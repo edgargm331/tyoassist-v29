@@ -1,27 +1,13 @@
-name = "tyo-assist-puente"
+# Worker del PUENTE (no de la app). El nombre debe ser exactamente el del Worker en Cloudflare.
+name = "tyoassist-v29"
 main = "index.js"
-compatibility_date = "2026-06-01"
-
-# Workers AI (plan gratuito). No necesita clave: el Worker lo usa a través de este enlace.
-[ai]
-binding = "AI"
+compatibility_date = "2025-01-01"
+keep_vars = true
 
 [vars]
-# Direcciones donde está publicada tu app, separadas por coma y sin "/" al final.
-# Si lo dejas vacío se acepta cualquier origen (el token sigue siendo obligatorio).
 ALLOWED_ORIGINS = "https://tyoassistx.edgargm331.workers.dev"
+# Solo Hydrogen 4. Si algún día quieres respaldo: "gemini-4-hydrogen,gemini-2.5-flash"
+GEMINI_MODELS = "gemini-4-hydrogen"
 
-# Modelos (opcional). Si borras estas líneas se usan los mismos valores desde el código.
-MODEL_TEXT = "@cf/google/gemma-4-26b-a4b-it"
-MODEL_TEXT_BACKUP = "@cf/meta/llama-4-scout-17b-16e-instruct"
-MODEL_VISION = "@cf/meta/llama-4-scout-17b-16e-instruct"
-MODEL_VISION_BACKUP = "@cf/google/gemma-4-26b-a4b-it"
-# Radiografías: doble lectura en paralelo; si cualquiera ve fractura, se reporta.
-MODEL_RX = "@cf/meta/llama-4-scout-17b-16e-instruct"
-MODEL_RX_SECOND = "@cf/moonshotai/kimi-k2.5"
-MODEL_AUDIO = "@cf/openai/whisper-large-v3-turbo"
-MODEL_AUDIO_BACKUP = "@cf/openai/whisper"
-MAX_OUTPUT_TOKENS = "4096"
-
-# El token NO va en este archivo. Guárdalo como secreto:
-#   npx wrangler secret put APP_ACCESS_TOKEN
+# GEMINI_API_KEY y APP_ACCESS_TOKEN NO van aquí.
+# Se guardan como Secret en Cloudflare -> Settings -> Variables and Secrets.
