@@ -1,4 +1,4 @@
-# Puente de IA de TyO Assist — v30 (híbrido)
+# Puente de IA de TyO Assist — v31 (híbrido + calendario del rol)
 
 Este repositorio es **solo del puente** (Worker `tyoassist-v29` en Cloudflare). Nada de esto va en el repositorio de la app (`tyoassist`).
 
@@ -13,6 +13,15 @@ Este repositorio es **solo del puente** (Worker `tyoassist-v29` en Cloudflare). 
 - El candado de radiografías se aplica con los dos proveedores.
 - Si Gemini da un error que se va a repetir (límite, clave inválida, modelo de pago), el puente deja de intentarlo un rato (1 a 15 min) para no hacerte esperar en cada nota.
 - El puente no guarda ni registra el contenido clínico.
+
+## Calendario del rol (v31)
+
+`/rol.ics` publica tu rol de guardias para el **Calendario del iPhone** (lo usa la app v65: Rol → Avisos en el Calendario).
+
+- Es la única dirección **sin token**, porque el Calendario no puede mandarlo. No usa la IA y no guarda nada: el rol (nombre de la guardia, cada cuántos días, horario, vacaciones y cambios) viaja dentro del propio enlace que arma la app. No lleva datos de pacientes ni tus notas.
+- Publica desde un mes atrás hasta ~13 meses adelante y el rol se repite solo, así que nunca se acaba.
+- Avisos que puedes elegir en la app: la noche anterior (20:00) y/o 1 o 3 horas antes.
+- Si después cambias guardias o vacaciones, la app te avisa que vuelvas a suscribirte (borras el calendario viejo y tocas «Suscribirme»).
 
 ## Archivos
 
@@ -50,4 +59,4 @@ Con Gemini encendido, «Probar conexión» le hace a Google una pregunta mínima
 
 ## Pruebas (opcional, en una computadora)
 
-`npm test` → 67 pruebas con IA simulada (no gastan cuota ni llaman a Google).
+`npm test` → 81 pruebas con IA simulada (no gastan cuota ni llaman a Google), incluidas 14 del calendario.

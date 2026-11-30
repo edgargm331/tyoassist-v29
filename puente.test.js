@@ -323,7 +323,7 @@ test("si ambos modelos se cuelgan → 502 antes de que la app corte, nombrando q
 test("«Probar conexión» informa también los modelos de fotos", async () => {
   const res = await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: APP, "X-TyO-Token": TOKEN } }), env(fakeAI(() => ({}))));
   const d = await res.json();
-  assert.equal(d.version, "30");
+  assert.equal(d.version, "31");
   assert.deepEqual(d.models.radiografia, ["@cf/meta/llama-4-scout-17b-16e-instruct", "@cf/moonshotai/kimi-k2.5"]);
   assert.deepEqual(d.models.imagen, ["@cf/meta/llama-4-scout-17b-16e-instruct", "@cf/google/gemma-4-26b-a4b-it"]);
 });
@@ -869,7 +869,7 @@ const get = (e) => worker.fetch(new Request(URL_PUENTE, { headers: { Origin: APP
 test("v30: «Probar conexión» con Gemini apagado lo dice y no llama a Google", async () => {
   await conGemini(() => { throw new Error("no debería llamar a Gemini"); }, async () => {
     const d = await (await get(env(fakeAI(() => ({})), { GEMINI_API_KEY: GKEY }))).json();
-    assert.equal(d.version, "30");
+    assert.equal(d.version, "31");
     assert.match(d.provider, /Gemini apagado/);
     assert.equal(d.gemini.activo, false);
     assert.equal(d.models.texto[0], "@cf/google/gemma-4-26b-a4b-it");
@@ -925,4 +925,231 @@ test("v30: una respuesta de Gemini con forma inesperada nunca rompe la nota: pas
     assert.match((await res.clone().json()).puente.motivo, /ilegible/);
     await comoLaApp(res);
   });
+});
+
+// ---------------------------------------------------------------------------
+// v31: calendario del rol (/rol.ics) para el Calendario del iPhone
+// ---------------------------------------------------------------------------
+
+const enc = (o) => Buffer.from(JSON.stringify(o), "utf8").toString("base64url");
+const cal = (d, extra = {}, init = {}) => worker.fetch(new Request(URL_PUENTE + "rol.ics?d=" + d, init), { CAL_HOY: "2026-12-01", ...extra });
+const ROL = { v: 1, a: ["n", 60], g: [["Guardia A-D", 4, "20261201", "0700", "0700"]], x: [], c: [] };
+
+function eventos(ics) {
+  const un = ics.replace(/\r\n /g, "");
+  return un.split("BEGIN:VEVENT").slice(1).map((b) => {
+    const get = (k) => { const m = b.match(new RegExp("\\r\\n" + k + "[;:]([^\\r]*)")); return m ? m[1] : ""; };
+    return { uid: get("UID"), start: get("DTSTART"), end: get("DTEND"), summary: get("SUMMARY"), alarms: (b.match(/TRIGGER:[^\r]*/g) || []).map((t) => t.slice(8)), raw: b };
+  });
+}
+
+// Copia literal de la app v64 (rolDia y auxiliares) para comparar los dos cálculos.
+function rolYmd(y, m, d) { return new Date(Date.UTC(y, m, d)).toISOString().slice(0, 10); }
+function rolParts(ymd) { const a = String(ymd).split("-").map(Number); return { y: a[0], m: a[1] - 1, d: a[2] }; }
+function rolDayNum(ymd) { const p = rolParts(ymd); return Math.round(Date.UTC(p.y, p.m, p.d) / 86400000); }
+function rolAddDays(ymd, n) { const p = rolParts(ymd); return rolYmd(p.y, p.m, p.d + n); }
+function rolMin(hm) { const a = String(hm).split(":").map(Number); return a[0] * 60 + a[1]; }
+function rolIsYmd(s) { return typeof s === "string" && /^\d{4}-\d{2}-\d{2}$/.test(s) && rolYmd(rolParts(s).y, rolParts(s).m, rolParts(s).d) === s; }
+function rolEnRotacion(g, ymd) {
+  if (!g || !rolIsYmd(g.inicio) || ymd < g.inicio) return false;
+  return (rolDayNum(ymd) - rolDayNum(g.inicio)) % g.n === 0;
+}
+function rolVacacion(d, ymd) { return d.vacaciones.find((v) => ymd >= v.desde && ymd <= v.hasta) || null; }
+function rolDia(d, ymd) {
+  const vac = rolVacacion(d, ymd);
+  const out = { fecha: ymd, vac, guardias: [], quitadas: [], notas: [] };
+  d.guardias.forEach((g) => {
+    const c = d.cambios.find((x) => x.fecha === ymd && x.gid === g.id);
+    const rot = rolEnRotacion(g, ymd);
+    if (c && c.tipo === "agregar" && !rot) { out.guardias.push({ g, origen: "agregada" }); return; }
+    if (!rot) return;
+    if (c && c.tipo === "quitar") out.quitadas.push({ g, por: "cambio" });
+    else if (vac) out.quitadas.push({ g, por: "vacaciones" });
+    else out.guardias.push({ g, origen: "rol" });
+  });
+  out.guardias.sort((a, b) => rolMin(a.g.ent) - rolMin(b.g.ent));
+  return out;
+}
+const comp = (ymd) => ymd.replace(/-/g, "");
+const hhmm = (hm) => hm.replace(":", "");
+
+test("v31: /rol.ics funciona SIN token (el Calendario no lo puede mandar) y responde un calendario", async () => {
+  const res = await cal(enc(ROL));
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get("Content-Type"), /^text\/calendar; charset=utf-8/);
+  assert.match(res.headers.get("Content-Disposition"), /^inline/);
+  assert.equal(res.headers.get("Access-Control-Allow-Origin"), "*");
+  const ics = await res.text();
+  assert.ok(ics.startsWith("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n"));
+  assert.ok(ics.endsWith("END:VCALENDAR\r\n"));
+  assert.match(ics, /X-WR-CALNAME:Guardias TyO/);
+  assert.match(ics, /BEGIN:VTIMEZONE\r\nTZID:America\/Mexico_City/);
+  assert.ok(Number(res.headers.get("X-TyO-Eventos")) > 100);
+});
+
+test("v31: el resto del puente sigue pidiendo token; /rol.ics no acepta POST", async () => {
+  const r1 = await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: APP } }), env(fakeAI(() => ({}))));
+  assert.equal(r1.status, 401);
+  const r2 = await worker.fetch(new Request(URL_PUENTE + "rol.ics?d=" + enc(ROL), { method: "POST", body: "{}" }), env(fakeAI(() => ({}))));
+  assert.equal(r2.status, 405);
+  const r3 = await worker.fetch(new Request(URL_PUENTE + "otra.ics?d=" + enc(ROL)), env(fakeAI(() => ({}))));
+  assert.equal(r3.status, 401, "solo /rol.ics es público");
+});
+
+test("v31: guardia A-D de 24 h → cada 4 días, termina al día siguiente, con aviso la noche anterior y 1 h antes", async () => {
+  const ev = eventos(await (await cal(enc(ROL))).text());
+  const dic = ev.filter((e) => /:202612/.test(e.start)).map((e) => e.start.split(":")[1]);
+  assert.deepEqual(dic.slice(0, 4), ["20261201T070000", "20261205T070000", "20261209T070000", "20261213T070000"]);
+  const e1 = ev.find((e) => e.start.endsWith("20261201T070000"));
+  assert.equal(e1.start, "TZID=America/Mexico_City:20261201T070000");
+  assert.equal(e1.end, "TZID=America/Mexico_City:20261202T070000");
+  assert.equal(e1.summary, "Guardia A-D");
+  assert.deepEqual(e1.alarms, ["-PT660M", "-PT60M"], "20:00 del día anterior = 11 h antes de las 7:00");
+  assert.match(e1.raw, /DESCRIPTION:De 7:00 a 7:00 del día siguiente\./);
+});
+
+test("v31: nocturna (19:00 → 7:00) y vespertina (14:00 → 21:00); sin alertas no hay VALARM", async () => {
+  const r = { v: 1, a: [], g: [["Nocturna", 2, "20261201", "1900", "0700"], ["Vespertina", 3, "20261202", "1400", "2100"]], x: [], c: [] };
+  const ev = eventos(await (await cal(enc(r))).text());
+  const n = ev.find((e) => e.summary === "Nocturna");
+  assert.equal(n.end.split(":")[1], comp(rolAddDays(n.start.split(":")[1].slice(0, 4) + "-" + n.start.split(":")[1].slice(4, 6) + "-" + n.start.split(":")[1].slice(6, 8), 1)) + "T070000");
+  const v = ev.find((e) => e.summary === "Vespertina");
+  assert.equal(v.start.split(":")[1].slice(0, 8), v.end.split(":")[1].slice(0, 8), "termina el mismo día");
+  assert.ok(ev.every((e) => e.alarms.length === 0));
+  assert.doesNotMatch(await (await cal(enc(r))).text(), /VALARM/);
+});
+
+test("v31: cambios y vacaciones igual que la app: «quitar» y vacaciones suspenden; «cubro» gana a todo", async () => {
+  const r = { v: 1, a: [120], g: [["Guardia A-D", 4, "20261201", "0700", "0700"]], x: [["20261208", "20261215"]], c: [["20261205", 0, 0], ["20261206", 0, 1], ["20261210", 0, 1]] };
+  const ev = eventos(await (await cal(enc(r))).text());
+  const dias = ev.filter((e) => e.summary !== "Vacaciones").map((e) => e.start.split(":")[1].slice(0, 8)).filter((x) => x < "20261220");
+  assert.deepEqual(dias, ["20261201", "20261206", "20261210", "20261217"], "5: quitada · 6 y 10: cubre (10 aunque esté de vacaciones) · 9 y 13: vacaciones");
+  const cub = ev.find((e) => e.start.includes("20261206"));
+  assert.equal(cub.summary, "Guardia A-D (cambio)");
+  assert.deepEqual(cub.alarms, ["-PT120M"]);
+  const vac = ev.find((e) => e.summary === "Vacaciones");
+  assert.equal(vac.start, "VALUE=DATE:20261208");
+  assert.equal(vac.end, "VALUE=DATE:20261216", "DTEND exclusivo: incluye el 15");
+  assert.match(vac.raw, /TRANSP:TRANSPARENT/);
+});
+
+test("v31: dos guardias el mismo día → dos eventos con UID distinto y estables entre consultas", async () => {
+  const r = { v: 1, a: [], g: [["Mañana", 1, "20261201", "0700", "1500"], ["Noche", 1, "20261201", "1900", "0700"]], x: [], c: [] };
+  const a = eventos(await (await cal(enc(r))).text());
+  const b = eventos(await (await cal(enc(r), { CAL_HOY: "2026-12-02" })).text());
+  const d1 = a.filter((e) => e.start.includes("20261203"));
+  assert.equal(d1.length, 2);
+  assert.notEqual(d1[0].uid, d1[1].uid);
+  const same = b.filter((e) => e.start.includes("20261203")).map((e) => e.uid);
+  assert.deepEqual(same, d1.map((e) => e.uid), "el mismo evento conserva su UID al día siguiente");
+});
+
+test("v31: nombres con acentos, comas o punto y coma se escapan; líneas ≤ 75 bytes con CRLF; máximo 60 caracteres", async () => {
+  const nombre = "Traumatología; urgencias, piso y quirófano — sábados ñ"; // 54 caracteres
+  const ics = await (await cal(enc({ v: 1, a: ["n"], g: [[nombre, 7, "20261201", "0800", "2000"], ["X".repeat(80), 7, "20261202", "0800", "2000"]], x: [], c: [] }))).text();
+  const lines = ics.split("\r\n");
+  assert.ok(lines.every((l) => Buffer.byteLength(l, "utf8") <= 75), "ninguna línea pasa de 75 bytes");
+  assert.ok(lines.some((l) => l.startsWith(" ")), "hubo líneas dobladas");
+  assert.ok(!/[^\r]\n/.test(ics), "solo CRLF");
+  const ev = eventos(ics);
+  const esc = ["Traumatología", "; urgencias", ", piso y quirófano — sábados ñ"].join(String.fromCharCode(92)); // con \; y \,
+  assert.equal(ev[0].summary, esc);
+  assert.ok(ev[0].raw.includes("DESCRIPTION:Mañana: " + esc + " a las 8:00"));
+  assert.equal(ev[1].summary, "X".repeat(60));
+});
+
+test("v31: ventana de un mes atrás a ~13 meses adelante; un rol que empieza en el futuro arranca ese día", async () => {
+  const ev = eventos(await (await cal(enc({ v: 1, a: [], g: [["Diaria", 1, "20250101", "0700", "1500"]], x: [], c: [] }))).text());
+  const fechas = ev.map((e) => e.start.split(":")[1].slice(0, 8));
+  assert.equal(fechas[0], comp(rolAddDays("2026-12-01", -31)));
+  assert.equal(fechas[fechas.length - 1], comp(rolAddDays("2026-12-01", 400)));
+  assert.equal(fechas.length, 432);
+  const fut = eventos(await (await cal(enc({ v: 1, a: [], g: [["Futura", 3, "20270115", "0700", "1500"]], x: [], c: [] }))).text());
+  assert.equal(fut[0].start.split(":")[1].slice(0, 8), "20270115");
+});
+
+test("v31: enlaces dañados o manipulados → 400 con texto claro (nunca 500)", async () => {
+  const malos = [
+    "", "no-es-base64!!", "A".repeat(7000), enc({ v: 2, g: ROL.g }), enc({ v: 1, g: [] }), enc({ v: 1, g: [["X", 8, "20261201", "0700", "0700"]] }),
+    enc({ v: 1, g: [["X", 4, "20260230", "0700", "0700"]] }), enc({ v: 1, g: [["X", 4, "20261201", "2460", "0700"]] }),
+    enc({ v: 1, g: ROL.g, c: [["20261205", 3, 0]] }), enc({ v: 1, g: ROL.g, a: [5000] }), enc({ v: 1, g: ROL.g, x: [["20261210", "20261201"]] }),
+    enc({ v: 1, g: [["X", 4.5, "20261201", "0700", "0700"]] }), Buffer.from("{rota", "utf8").toString("base64url"), enc([1, 2, 3]),
+    Buffer.from([0xff, 0xfe, 0x00]).toString("base64url")
+  ];
+  for (const d of malos) {
+    const res = await cal(d);
+    assert.equal(res.status, 400, "debió rechazar: " + d.slice(0, 40));
+    assert.match(res.headers.get("Content-Type"), /^text\/plain/);
+    assert.match(await res.text(), /Vuelve a suscribirte/);
+  }
+});
+
+test("v31: HEAD responde encabezados sin cuerpo; un origen ajeno también puede leer el calendario", async () => {
+  const h = await cal(enc(ROL), {}, { method: "HEAD" });
+  assert.equal(h.status, 200);
+  assert.equal(await h.text(), "");
+  const o = await cal(enc(ROL), { ALLOWED_ORIGINS: APP }, { headers: { Origin: "https://otra.app" } });
+  assert.equal(o.status, 200);
+  assert.equal(o.headers.get("Access-Control-Allow-Origin"), "*");
+});
+
+test("v31: el calendario nunca usa la IA ni llama a Google", async () => {
+  await conGemini(() => { throw new Error("no debería llamar a Gemini"); }, async (calls) => {
+    const ai = fakeAI(() => { throw new Error("no debería usar la IA"); });
+    const res = await worker.fetch(new Request(URL_PUENTE + "rol.ics?d=" + enc(ROL)), envG(ai, { CAL_HOY: "2026-12-01" }));
+    assert.equal(res.status, 200);
+    assert.equal(ai.calls.length, 0);
+    assert.equal(calls.length, 0);
+  });
+});
+
+test("v31: «Probar conexión» avisa que el puente ya tiene calendario", async () => {
+  const d = await (await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: APP, "X-TyO-Token": TOKEN } }), env(fakeAI(() => ({}))))).json();
+  assert.equal(d.calendario, true);
+  assert.equal(d.version, "31");
+});
+
+test("v31: 300 roles al azar → el calendario coincide día por día con el cálculo de la app (rolDia)", async () => {
+  let seed = 20261130;
+  const rnd = (n) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+  const hoy = "2026-12-01";
+  const hms = ["07:00", "08:00", "14:00", "19:00", "21:30", "00:00"];
+  for (let k = 0; k < 300; k++) {
+    const ng = 1 + rnd(3);
+    const guardias = [];
+    for (let i = 0; i < ng; i++) {
+      const ent = hms[rnd(hms.length)];
+      guardias.push({ id: "g" + i, nombre: "G" + i, n: 1 + rnd(7), inicio: rolAddDays(hoy, rnd(120) - 60), ent, sal: rnd(3) ? hms[rnd(hms.length)] : ent });
+    }
+    const vacaciones = [];
+    for (let i = 0; i < rnd(4); i++) { const a = rolAddDays(hoy, rnd(300) - 40); vacaciones.push({ desde: a, hasta: rolAddDays(a, rnd(15)) }); }
+    const cambios = [];
+    for (let i = 0; i < rnd(12); i++) {
+      const c = { fecha: rolAddDays(hoy, rnd(200) - 30), gid: "g" + rnd(ng), tipo: rnd(2) ? "agregar" : "quitar" };
+      if (!cambios.some((x) => x.fecha === c.fecha && x.gid === c.gid)) cambios.push(c);
+    }
+    const d = { guardias, vacaciones, cambios, notas: [] };
+    const payload = {
+      v: 1, a: [],
+      g: guardias.map((g) => [g.nombre, g.n, comp(g.inicio), hhmm(g.ent), hhmm(g.sal)]),
+      x: vacaciones.map((v) => [comp(v.desde), comp(v.hasta)]),
+      c: cambios.map((c) => [comp(c.fecha), Number(c.gid.slice(1)), c.tipo === "agregar" ? 1 : 0])
+    };
+    const esperado = [];
+    for (let f = rolAddDays(hoy, -31); f <= rolAddDays(hoy, 400); f = rolAddDays(f, 1)) {
+      rolDia(d, f).guardias.forEach((it) => esperado.push(it.g.nombre + "@" + comp(f) + "T" + hhmm(it.g.ent) + "00" + (it.origen === "agregada" ? "+" : "")));
+    }
+    const res = await cal(enc(payload));
+    const got = eventos(await res.text()).filter((e) => e.summary !== "Vacaciones").map((e) => e.summary.replace(" (cambio)", "") + "@" + e.start.split(":")[1] + (/\(cambio\)$/.test(e.summary) ? "+" : ""));
+    assert.deepEqual(got, esperado, "rol #" + k);
+  }
+});
+
+test("v31: rol diario con 3 avisos se genera rápido y con tamaño razonable", async () => {
+  const r = { v: 1, a: ["n", 60, 180], g: [["Diaria", 1, "20261101", "0700", "1500"], ["Noche", 1, "20261101", "1900", "0700"]], x: [], c: [] };
+  const t0 = performance.now();
+  const ics = await (await cal(enc(r))).text();
+  const ms = performance.now() - t0;
+  assert.ok(ms < 400, "tardó " + ms.toFixed(0) + " ms");
+  assert.ok(ics.length < 900_000, ics.length + " bytes");
 });

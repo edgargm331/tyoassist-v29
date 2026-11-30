@@ -1,5 +1,5 @@
 /**
- * TyO Assist — Puente de IA v30 (híbrido)
+ * TyO Assist — Puente de IA v31 (híbrido + calendario del rol)
  *
  * - Gemini (GEMINI_ACTIVO = "si" + secreto GEMINI_API_KEY): primero Gemini 4 Hydrogen con razonamiento
  *   controlado (bajo; medio en radiografías). Si Google falla, tarda o pone límite (429), responde el
@@ -10,9 +10,11 @@
  *   systemInstruction → candidates): la app NO necesita cambios, solo URL y token en ⚙️ Ajustes.
  * - El modelo lo decide este puente (variables), no la app. No guarda ni registra el contenido clínico.
  * - Token obligatorio (secreto APP_ACCESS_TOKEN). La clave de Gemini solo como secreto GEMINI_API_KEY.
+ * - v31: /rol.ics publica el rol de guardias para el Calendario del iPhone (sin token, sin IA, sin guardar
+ *   nada: el rol viaja en el propio enlace que arma la app).
  */
 
-const VERSION = "30";
+const VERSION = "31";
 const SERVICE = "tyo-assist-proxy"; // nombre que espera el botón «Probar conexión» de la app
 
 const DEFAULTS = {
@@ -902,6 +904,277 @@ async function generateCloudflare(ctx, env, cfg, start, meta) {
 }
 
 // ---------------------------------------------------------------------------
+// v31: Calendario del rol de guardias (suscripción del Calendario del iPhone)
+// GET /rol.ics?d=<rol codificado por la app>. Público a propósito: el Calendario no puede mandar el token.
+// No usa la IA, no guarda nada y solo responde lo que viene en su propio enlace (sin datos de pacientes).
+// Formato de «d» (JSON en base64url, lo arma la app v65):
+//   { v: 1, a: ["n", 60], g: [[nombre, n, "AAAAMMDD", "HHMM", "HHMM"]], x: [["AAAAMMDD", "AAAAMMDD"]], c: [["AAAAMMDD", índice, 1|0]] }
+//   a: "n" = la noche anterior a las 20:00; número = minutos antes. c: 1 = cubro (agregar), 0 = cambié (quitar).
+// ---------------------------------------------------------------------------
+
+const CAL = {
+  path: "/rol.ics",
+  maxD: 6000,          // caracteres del parámetro «d»
+  maxG: 12, maxX: 60, maxC: 300, maxA: 3,
+  pasado: 31,          // días hacia atrás que se publican
+  futuro: 400,         // días hacia adelante (el rol se repite solo: siempre hay ~13 meses)
+  tz: "America/Mexico_City",
+  offsetMin: -360,     // centro de México: UTC−6 todo el año (sin horario de verano desde 2022)
+  nombre: "Guardias TyO",
+  color: "#D6A540",
+  nocheMin: 20 * 60    // «la noche anterior» = 20:00
+};
+
+const CAL_ERROR = "Enlace del calendario inválido. Vuelve a suscribirte desde TyO Assist (Rol → Avisos en el Calendario).";
+
+function calHeaders(extra) {
+  return {
+    "Content-Type": "text/calendar; charset=utf-8",
+    "Content-Disposition": 'inline; filename="guardias-tyo.ics"',
+    "Cache-Control": "public, max-age=3600",
+    "Access-Control-Allow-Origin": "*",
+    "X-Content-Type-Options": "nosniff",
+    ...(extra || {})
+  };
+}
+
+function calFail(status, msg) {
+  return new Response(msg || CAL_ERROR, {
+    status,
+    headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" }
+  });
+}
+
+// ---------- fechas como días de calendario (aritmética en UTC, igual que la app) ----------
+function calYmd(y, m, d) { return new Date(Date.UTC(y, m, d)).toISOString().slice(0, 10); }
+function calParts(ymd) { const a = String(ymd).split("-").map(Number); return { y: a[0], m: a[1] - 1, d: a[2] }; }
+function calDayNum(ymd) { const p = calParts(ymd); return Math.round(Date.UTC(p.y, p.m, p.d) / 86400000); }
+function calAddDays(ymd, n) { const p = calParts(ymd); return calYmd(p.y, p.m, p.d + n); }
+function calCompactToYmd(s) {
+  if (typeof s !== "string" || !/^\d{8}$/.test(s)) return "";
+  const ymd = s.slice(0, 4) + "-" + s.slice(4, 6) + "-" + s.slice(6, 8);
+  const p = calParts(ymd);
+  return p.y >= 2000 && p.y <= 2100 && calYmd(p.y, p.m, p.d) === ymd ? ymd : "";
+}
+function calHm(s) {
+  if (typeof s !== "string" || !/^([01]\d|2[0-3])[0-5]\d$/.test(s)) return -1;
+  return Number(s.slice(0, 2)) * 60 + Number(s.slice(2, 4));
+}
+function calHoy(env) {
+  const forced = calCompactToYmd(String((env && env.CAL_HOY) || "").replace(/-/g, "")); // solo para pruebas automáticas
+  if (forced) return forced;
+  return new Date(Date.now() + CAL.offsetMin * 60000).toISOString().slice(0, 10);
+}
+
+function calText(s, max) {
+  return String(s == null ? "" : s).replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+}
+
+function calB64urlToText(d) {
+  if (typeof d !== "string" || !d || d.length > CAL.maxD || !/^[A-Za-z0-9_-]+$/.test(d)) return null;
+  try {
+    const b64 = d.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((d.length + 3) % 4);
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch (_) {
+    return null;
+  }
+}
+
+// Valida todo lo que viene en el enlace; cualquier cosa rara → null (400).
+function calParse(d) {
+  const txt = calB64urlToText(d);
+  if (txt === null) return null;
+  let o;
+  try { o = JSON.parse(txt); } catch (_) { return null; }
+  if (!o || typeof o !== "object" || o.v !== 1 || !Array.isArray(o.g) || !o.g.length || o.g.length > CAL.maxG) return null;
+  const guardias = [];
+  for (const g of o.g) {
+    if (!Array.isArray(g) || g.length !== 5) return null;
+    const n = g[1];
+    const inicio = calCompactToYmd(g[2]);
+    const ent = calHm(g[3]);
+    const sal = calHm(g[4]);
+    if (!Number.isInteger(n) || n < 1 || n > 7 || !inicio || ent < 0 || sal < 0) return null;
+    guardias.push({ nombre: calText(g[0], 60) || "Guardia", n, inicio, ent, sal, compact: g[2] });
+  }
+  const vac = [];
+  for (const x of Array.isArray(o.x) ? o.x.slice(0, CAL.maxX) : []) {
+    const desde = Array.isArray(x) ? calCompactToYmd(x[0]) : "";
+    const hasta = Array.isArray(x) ? calCompactToYmd(x[1]) : "";
+    if (!desde || !hasta || hasta < desde) return null;
+    vac.push({ desde, hasta });
+  }
+  const cambios = [];
+  for (const c of Array.isArray(o.c) ? o.c.slice(0, CAL.maxC) : []) {
+    const fecha = Array.isArray(c) ? calCompactToYmd(c[0]) : "";
+    if (!fecha || !Number.isInteger(c[1]) || c[1] < 0 || c[1] >= guardias.length || (c[2] !== 0 && c[2] !== 1)) return null;
+    if (cambios.some((y) => y.fecha === fecha && y.gi === c[1])) continue;
+    cambios.push({ fecha, gi: c[1], tipo: c[2] === 1 ? "agregar" : "quitar" });
+  }
+  const alertas = [];
+  for (const a of Array.isArray(o.a) ? o.a.slice(0, CAL.maxA) : []) {
+    if (a === "n" || (Number.isInteger(a) && a >= 0 && a <= 2880)) { if (!alertas.includes(a)) alertas.push(a); }
+    else return null;
+  }
+  return { guardias, vac, cambios, alertas };
+}
+
+// Mismo cálculo que rolDia() de la app (v60): «agregar» gana a todo; vacaciones y «quitar» suspenden sin mover el rol.
+function calEnRotacion(g, ymd) {
+  if (ymd < g.inicio) return false;
+  return (calDayNum(ymd) - calDayNum(g.inicio)) % g.n === 0;
+}
+function calDia(r, ymd) {
+  const vac = r.vac.some((v) => ymd >= v.desde && ymd <= v.hasta);
+  const out = [];
+  r.guardias.forEach((g, gi) => {
+    const c = r.cambios.find((x) => x.fecha === ymd && x.gi === gi);
+    const rot = calEnRotacion(g, ymd);
+    if (c && c.tipo === "agregar" && !rot) { out.push({ gi, origen: "agregada" }); return; }
+    if (!rot) return;
+    if (c && c.tipo === "quitar") return;
+    if (vac) return;
+    out.push({ gi, origen: "rol" });
+  });
+  return out.sort((a, b) => r.guardias[a.gi].ent - r.guardias[b.gi].ent);
+}
+
+// ---------- iCalendar ----------
+function calEsc(s) {
+  return String(s).replace(/\\/g, "\\\\").replace(/;/g, "\\;").replace(/,/g, "\\,").replace(/\r?\n/g, "\\n");
+}
+
+// Líneas de máximo 75 bytes (RFC 5545 §3.1) sin partir caracteres UTF-8.
+function calFold(line) {
+  const enc = new TextEncoder();
+  if (enc.encode(line).length <= 75) return line;
+  const out = [];
+  let cur = "";
+  let curBytes = 0;
+  let limit = 75;
+  for (const ch of line) {
+    const b = enc.encode(ch).length;
+    if (curBytes + b > limit) {
+      out.push(cur);
+      cur = "";
+      curBytes = 0;
+      limit = 74; // la continuación empieza con un espacio
+    }
+    cur += ch;
+    curBytes += b;
+  }
+  out.push(cur);
+  return out.join("\r\n ");
+}
+
+function calStamp(ymd, min) {
+  const hh = String(Math.floor(min / 60)).padStart(2, "0");
+  const mm = String(min % 60).padStart(2, "0");
+  return ymd.replace(/-/g, "") + "T" + hh + mm + "00";
+}
+
+function calHoraTxt(min) {
+  return Math.floor(min / 60) + ":" + String(min % 60).padStart(2, "0");
+}
+
+function calDur(g) {
+  let d = g.sal - g.ent;
+  if (d <= 0) d += 1440;
+  return d;
+}
+
+function calAlarmas(r, g, nombre) {
+  const out = [];
+  for (const a of r.alertas) {
+    const antes = a === "n" ? g.ent + (1440 - CAL.nocheMin) : a;
+    const desc = a === "n"
+      ? "Mañana: " + nombre + " a las " + calHoraTxt(g.ent)
+      : nombre + " a las " + calHoraTxt(g.ent);
+    out.push("BEGIN:VALARM", "ACTION:DISPLAY", "DESCRIPTION:" + calEsc(desc), "TRIGGER:-PT" + antes + "M", "END:VALARM");
+  }
+  return out;
+}
+
+function calIcs(r, hoy) {
+  const desde = calAddDays(hoy, -CAL.pasado);
+  const hasta = calAddDays(hoy, CAL.futuro);
+  const stamp = calStamp(hoy, 0) + "Z";
+  const L = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "PRODID:-//TyO Assist//Rol de guardias (puente v31)//ES",
+    "CALSCALE:GREGORIAN",
+    "METHOD:PUBLISH",
+    "X-WR-CALNAME:" + CAL.nombre,
+    "X-WR-CALDESC:" + calEsc("Rol de guardias de TyO Assist. Se actualiza solo; los cambios nuevos se agregan volviendo a suscribirte desde la app."),
+    "X-WR-TIMEZONE:" + CAL.tz,
+    "X-APPLE-CALENDAR-COLOR:" + CAL.color,
+    "REFRESH-INTERVAL;VALUE=DURATION:PT12H",
+    "X-PUBLISHED-TTL:PT12H",
+    "BEGIN:VTIMEZONE",
+    "TZID:" + CAL.tz,
+    "BEGIN:STANDARD",
+    "DTSTART:19700101T000000",
+    "TZOFFSETFROM:-0600",
+    "TZOFFSETTO:-0600",
+    "TZNAME:CST",
+    "END:STANDARD",
+    "END:VTIMEZONE"
+  ];
+  let eventos = 0;
+  for (let f = desde; f <= hasta; f = calAddDays(f, 1)) {
+    for (const it of calDia(r, f)) {
+      const g = r.guardias[it.gi];
+      const fin = g.ent + calDur(g);
+      const finDia = calAddDays(f, Math.floor(fin / 1440));
+      const nombre = g.nombre + (it.origen === "agregada" ? " (cambio)" : "");
+      const horario = "De " + calHoraTxt(g.ent) + " a " + calHoraTxt(g.sal) + (g.sal <= g.ent ? " del día siguiente" : "") + ".";
+      L.push(
+        "BEGIN:VEVENT",
+        "UID:tyo-g" + it.gi + "-" + g.compact + "-" + f.replace(/-/g, "") + "@tyoassist",
+        "DTSTAMP:" + stamp,
+        "DTSTART;TZID=" + CAL.tz + ":" + calStamp(f, g.ent),
+        "DTEND;TZID=" + CAL.tz + ":" + calStamp(finDia, fin % 1440),
+        "SUMMARY:" + calEsc(nombre),
+        "DESCRIPTION:" + calEsc(horario + (it.origen === "agregada" ? " Guardia que cubres (cambio)." : "") + " Rol de TyO Assist."),
+        "TRANSP:OPAQUE",
+        ...calAlarmas(r, g, nombre),
+        "END:VEVENT"
+      );
+      eventos++;
+    }
+  }
+  for (const v of r.vac) {
+    if (v.hasta < desde || v.desde > hasta) continue;
+    L.push(
+      "BEGIN:VEVENT",
+      "UID:tyo-vac-" + v.desde.replace(/-/g, "") + "-" + v.hasta.replace(/-/g, "") + "@tyoassist",
+      "DTSTAMP:" + stamp,
+      "DTSTART;VALUE=DATE:" + v.desde.replace(/-/g, ""),
+      "DTEND;VALUE=DATE:" + calAddDays(v.hasta, 1).replace(/-/g, ""),
+      "SUMMARY:Vacaciones",
+      "TRANSP:TRANSPARENT",
+      "END:VEVENT"
+    );
+  }
+  L.push("END:VCALENDAR");
+  return { text: L.map(calFold).join("\r\n") + "\r\n", eventos };
+}
+
+function calendarResponse(request, env) {
+  if (request.method !== "GET" && request.method !== "HEAD") return calFail(405, "Método no permitido.");
+  const url = new URL(request.url);
+  const r = calParse(url.searchParams.get("d") || "");
+  if (!r) return calFail(400);
+  const { text, eventos } = calIcs(r, calHoy(env));
+  const headers = calHeaders({ "X-TyO-Eventos": String(eventos) });
+  return new Response(request.method === "HEAD" ? null : text, { status: 200, headers });
+}
+
+// ---------------------------------------------------------------------------
 // Estado (botón «Probar conexión»)
 // ---------------------------------------------------------------------------
 
@@ -937,6 +1210,7 @@ async function health(env) {
     keyConfigured: ai || gemOk,
     tokenProtected: true,
     originsRestricted: configuredOrigins(env).length > 0,
+    calendario: true,
     gemini,
     models: { texto: pre(cfg.textModels), imagen: pre(cfg.visionModels), radiografia: pre(cfg.rxModels), audio: pre(cfg.audioModels) }
   };
@@ -948,6 +1222,9 @@ async function health(env) {
 
 export default {
   async fetch(request, env) {
+    // Calendario del rol: público (el Calendario del iPhone no manda token) y nunca toca la IA.
+    if (new URL(request.url).pathname === CAL.path) return calendarResponse(request, env);
+
     const { origin, allowed } = originCheck(request, env);
     const cors = corsHeaders(allowed ? origin : null);
     if (!allowed) return json({ error: "Origen no autorizado. Agrega la dirección de tu app en ALLOWED_ORIGINS." }, 403, cors);
