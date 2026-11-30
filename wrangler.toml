@@ -1,13 +1,36 @@
 # Worker del PUENTE (no de la app). El nombre debe ser exactamente el del Worker en Cloudflare.
 name = "tyoassist-v29"
 main = "index.js"
-compatibility_date = "2025-01-01"
+compatibility_date = "2026-06-01"
 keep_vars = true
 
-[vars]
-ALLOWED_ORIGINS = "https://tyoassistx.edgargm331.workers.dev"
-# Solo Hydrogen 4. Si algún día quieres respaldo: "gemini-4-hydrogen,gemini-2.5-flash"
-GEMINI_MODELS = "gemini-4-hydrogen"
+# Workers AI (gratis, sin clave): IA principal mientras Gemini esté apagado y respaldo cuando esté encendido.
+[ai]
+binding = "AI"
 
-# GEMINI_API_KEY y APP_ACCESS_TOKEN NO van aquí.
-# Se guardan como Secret en Cloudflare -> Settings -> Variables and Secrets.
+[vars]
+# Dirección de tu app, sin "/" al final (varias: separadas por coma).
+ALLOWED_ORIGINS = "https://tyoassistx.edgargm331.workers.dev"
+
+# ---- Gemini ----
+# "no" = solo Cloudflare (gratis).
+# Cámbialo a "si" SOLO después de activar la facturación en AI Studio: en el plan gratuito
+# Google puede usar lo que envías (incluido el audio del dictado) para mejorar sus productos.
+GEMINI_ACTIVO = "no"
+GEMINI_MODELO = "gemini-4-hydrogen"
+
+# ---- Cloudflare Workers AI (si borras estas líneas se usan los mismos valores del código) ----
+MODEL_TEXT = "@cf/google/gemma-4-26b-a4b-it"
+MODEL_TEXT_BACKUP = "@cf/meta/llama-4-scout-17b-16e-instruct"
+MODEL_VISION = "@cf/meta/llama-4-scout-17b-16e-instruct"
+MODEL_VISION_BACKUP = "@cf/google/gemma-4-26b-a4b-it"
+# Radiografías: doble lectura en paralelo; si cualquiera ve fractura, se reporta.
+MODEL_RX = "@cf/meta/llama-4-scout-17b-16e-instruct"
+MODEL_RX_SECOND = "@cf/moonshotai/kimi-k2.5"
+MODEL_AUDIO = "@cf/openai/whisper-large-v3-turbo"
+MODEL_AUDIO_BACKUP = "@cf/openai/whisper"
+MAX_OUTPUT_TOKENS = "4096"
+
+# Los secretos NUNCA van aquí ni en GitHub:
+#   APP_ACCESS_TOKEN (obligatorio) y GEMINI_API_KEY (solo si usas Gemini)
+#   → Cloudflare → Workers → tyoassist-v29 → Settings → Variables and Secrets (tipo Secret).

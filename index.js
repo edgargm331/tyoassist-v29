@@ -1,165 +1,981 @@
-// index.js — Puente IA TyO Assist v3.0 (Gemini 4 Hydrogen)
-// TODO pasa por gemini-4-hydrogen usando TU clave (GEMINI_API_KEY, Secret en Cloudflare).
-// La app no puede elegir otro modelo: el Worker ignora cualquier "model" que venga en la petición.
-//
-// Variables en Cloudflare (Settings -> Variables and Secrets):
-//   GEMINI_API_KEY    Secret  (obligatoria) — NUNCA en GitHub
-//   APP_ACCESS_TOKEN  Secret  (recomendada; la app la manda en X-TyO-Token) — NUNCA en GitHub
-//   ALLOWED_ORIGINS   Text    (en wrangler.toml)
-//   GEMINI_MODELS     Text    (en wrangler.toml; por defecto solo "gemini-4-hydrogen")
+/**
+ * TyO Assist — Puente de IA v30 (híbrido)
+ *
+ * - Gemini (GEMINI_ACTIVO = "si" + secreto GEMINI_API_KEY): primero Gemini 4 Hydrogen con razonamiento
+ *   controlado (bajo; medio en radiografías). Si Google falla, tarda o pone límite (429), responde el
+ *   respaldo gratuito de Cloudflare Workers AI en la misma solicitud.
+ * - Sin Gemini (GEMINI_ACTIVO = "no", valor por defecto): solo Cloudflare Workers AI, igual que el v29.2
+ *   (doble lectura de radiografías, candado «no descarta fractura», reparación del JSON y Whisper).
+ * - Un solo archivo y sin dependencias. Habla el formato de la app (contents / generationConfig /
+ *   systemInstruction → candidates): la app NO necesita cambios, solo URL y token en ⚙️ Ajustes.
+ * - El modelo lo decide este puente (variables), no la app. No guarda ni registra el contenido clínico.
+ * - Token obligatorio (secreto APP_ACCESS_TOKEN). La clave de Gemini solo como secreto GEMINI_API_KEY.
+ */
 
-const WORKER_VERSION = "3.0";
-const DEFAULT_MODELS = ["gemini-4-hydrogen"];
-const MAX_BODY_BYTES = 20 * 1024 * 1024;
-const RETRY_SAME_MODEL = new Set([429, 500, 503]);   // reintenta el mismo modelo 1 vez
-const TRY_NEXT_MODEL = new Set([400, 403, 404, 429, 500, 503]); // solo si configuras respaldo
-const NL = String.fromCharCode(10);
+const VERSION = "30";
+const SERVICE = "tyo-assist-proxy"; // nombre que espera el botón «Probar conexión» de la app
 
-const SPECIALTY_PROMPTS = {
-  tyo: "Especialidad: Traumatología y Ortopedia (México). Aplica NOM-004-SSA3-2012, expande abreviaturas TyO (RAFI, RCFI, NVD, FSP, AO, Gustilo), nunca inventes signos vitales, dosis ni lateralidad; marca datos faltantes como [NO REFERIDO].",
-  gine: "Especialidad: Ginecología y Obstetricia (México). Aplica NOM-004-SSA3-2012 y NOM-007-SSA2-2016; nunca inventes SDG, FCF, actividad uterina ni dosis; marca datos faltantes como [NO REFERIDO].",
-  cirugia: "Especialidad: Cirugía General (México). Aplica NOM-004-SSA3-2012; nunca inventes hallazgos abdominales, signos vitales ni tiempos quirúrgicos; marca datos faltantes como [NO REFERIDO].",
-  mi: "Especialidad: Medicina Interna (México). Aplica NOM-004-SSA3-2012; conserva cifras de laboratorio exactas y marca datos faltantes como [NO REFERIDO].",
-  pediatria: "Especialidad: Pediatría (México). Aplica NOM-004-SSA3-2012; nunca calcules ni modifiques dosis mg/kg sin indicación explícita; marca datos faltantes como [NO REFERIDO].",
-  anestesia: "Especialidad: Anestesiología (México). Aplica NOM-004-SSA3-2012 y NOM-006-SSA3-2011; conserva ASA, vía aérea y monitorización exactas; marca datos faltantes como [NO REFERIDO]."
+const DEFAULTS = {
+  MODEL_TEXT: "@cf/google/gemma-4-26b-a4b-it",
+  MODEL_TEXT_BACKUP: "@cf/meta/llama-4-scout-17b-16e-instruct",
+  // Fotos: primero Llama 4 Scout (multimodal, responde sin «pensar»), luego Gemma 4.
+  MODEL_VISION: "@cf/meta/llama-4-scout-17b-16e-instruct",
+  MODEL_VISION_BACKUP: "@cf/google/gemma-4-26b-a4b-it",
+  // Radiografías: doble lectura en paralelo con dos modelos distintos (si cualquiera ve fractura, se reporta).
+  MODEL_RX: "@cf/meta/llama-4-scout-17b-16e-instruct",
+  MODEL_RX_SECOND: "@cf/moonshotai/kimi-k2.5",
+  MODEL_AUDIO: "@cf/openai/whisper-large-v3-turbo",
+  MODEL_AUDIO_BACKUP: "@cf/openai/whisper",
+  MAX_OUTPUT_TOKENS: 4096
 };
 
-function csv(v) { return String(v || "").split(",").map((s) => s.trim()).filter(Boolean); }
-function getModels(env) { const l = csv(env.GEMINI_MODELS); return l.length ? l : DEFAULT_MODELS; }
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const BODY_LIMIT_BYTES = 8 * 1024 * 1024; // 8 MB (foto comprimida o audio de varios minutos)
+const DEFAULT_TIME_BUDGET_MS = 40_000;    // la app corta a los 45 s
+const BACKUP_SHARE = 0.4;                 // parte del tiempo que siempre queda para el modelo de respaldo
+const VISION_MAX_TOKENS = 2048;           // las fotos devuelven JSON corto
+const MIN_TOKEN_LENGTH = 16;
+const IMAGE_MIME = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+const LOCAL_ORIGINS = [
+  "http://localhost:8787", "http://127.0.0.1:8787",
+  "http://localhost:8000", "http://127.0.0.1:8000",
+  "http://localhost:3000", "http://127.0.0.1:3000"
+];
 
-function originAllowed(request, env) {
-  const allow = csv(env.ALLOWED_ORIGINS);
-  const origin = request.headers.get("Origin");
-  if (allow.length === 0 || !origin) return true;
-  return allow.includes(origin);
+const GUARD = [
+  "Eres un asistente de redacción clínica para médicos en México.",
+  "No inventes datos, cifras, dosis, hallazgos, lateralidad ni diagnósticos que no estén en la entrada.",
+  "Si falta información, indícalo tal como pidan las instrucciones; nunca la completes por tu cuenta.",
+  "Responde en español de México."
+].join(" ");
+
+const QUOTA_MESSAGE = "Se agotó la cuota gratuita de IA de hoy (10,000 neuronas). Se renueva a las 18:00, hora del centro de México. Todo lo que funciona sin internet sigue disponible.";
+
+// Gemini (opcional)
+const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/";
+const GEMINI_DEFAULT_MODEL = "gemini-4-hydrogen";
+const GEMINI_TIMEOUT_MS = 25_000;         // tope por intento; el resto del tiempo queda para el respaldo
+const GEMINI_RESERVE_MS = 12_000;         // tiempo que se guarda para Cloudflare si Gemini falla (máx. 30 % del total)
+const GEMINI_PING_MS = 8_000;             // «Probar conexión» (la app espera 15 s)
+const GEMINI_THINK = { texto: "low", rx: "medium" };
+const GEMINI_SAMPLING = ["temperature", "topP", "topK", "top_p", "top_k", "candidateCount", "candidate_count"];
+// Segundos sin intentar Gemini después de ciertos errores (evita esperar un error seguro en cada nota).
+const GEMINI_PAUSE_S = { cuota: 60, cuota_dia: 1800, pago: 900, clave: 900, permiso: 900, modelo: 900 };
+
+// ---------------------------------------------------------------------------
+// Utilidades
+// ---------------------------------------------------------------------------
+
+class PuenteError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
 }
 
-function buildCors(request, env) {
-  const origin = request.headers.get("Origin") || "*";
-  const allow = csv(env.ALLOWED_ORIGINS);
-  const ao = allow.length === 0 ? origin : (allow.includes(origin) ? origin : allow[0]);
+class Reintentable extends Error {} // falla de un modelo: se intenta el de respaldo
+
+function json(data, status, headers) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...headers }
+  });
+}
+
+function config(env) {
+  const pick = (k) => String((env && env[k]) || "").trim() || DEFAULTS[k];
+  const max = Number.parseInt(env && env.MAX_OUTPUT_TOKENS, 10);
+  const budget = Number.parseInt(env && env.TIME_BUDGET_MS, 10); // solo para pruebas automáticas
   return {
-    "Access-Control-Allow-Origin": ao,
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, X-TyO-Token",
-    "Access-Control-Expose-Headers": "X-TyO-Model",
-    "Access-Control-Max-Age": "86400",
-    Vary: "Origin"
+    textModels: unique([pick("MODEL_TEXT"), pick("MODEL_TEXT_BACKUP")]),
+    visionModels: unique([pick("MODEL_VISION"), pick("MODEL_VISION_BACKUP")]),
+    rxModels: unique([pick("MODEL_RX"), pick("MODEL_RX_SECOND")]),
+    audioModels: unique([pick("MODEL_AUDIO"), pick("MODEL_AUDIO_BACKUP")]),
+    maxTokens: Number.isFinite(max) ? Math.min(Math.max(max, 512), 8192) : DEFAULTS.MAX_OUTPUT_TOKENS,
+    budget: Number.isFinite(budget) ? Math.min(Math.max(budget, 1000), 44_000) : DEFAULT_TIME_BUDGET_MS
   };
 }
 
-function json(body, status, cors, extra) {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", ...cors, ...(extra || {}) }
-  });
+// Tiempo para un modelo: si hay respaldo después, se le reserva su parte para que siempre alcance a intentar.
+function attemptDeadline(start, cfg, isLast) {
+  const rem = cfg.budget - (Date.now() - start);
+  const min = minAttemptMs(cfg);
+  if (rem < min) return 0;
+  const cap = isLast ? rem : Math.max(min, rem - Math.round(cfg.budget * BACKUP_SHARE));
+  return Date.now() + cap;
+}
+
+function minAttemptMs(cfg) {
+  return Math.min(2500, Math.round(cfg.budget * 0.1));
+}
+
+function unique(list) {
+  return [...new Set(list.filter(Boolean))];
+}
+
+function configuredOrigins(env) {
+  const raw = [env && env.ALLOWED_ORIGINS, env && env.APP_ORIGIN].filter(Boolean).join(",");
+  return raw.split(",").map((s) => s.trim().replace(/\/+$/, "")).filter(Boolean);
+}
+
+function originCheck(request, env) {
+  const origin = request.headers.get("Origin");
+  if (!origin) return { origin: null, allowed: true };
+  const list = configuredOrigins(env);
+  // Sin lista configurada se acepta cualquier origen: el token sigue siendo obligatorio.
+  if (!list.length) return { origin, allowed: true };
+  return { origin, allowed: list.includes(origin) || LOCAL_ORIGINS.includes(origin) };
+}
+
+function corsHeaders(origin) {
+  const h = {
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, X-TyO-Token",
+    "Access-Control-Max-Age": "86400",
+    "Vary": "Origin"
+  };
+  if (origin) h["Access-Control-Allow-Origin"] = origin;
+  return h;
 }
 
 function safeEqual(a, b) {
   const enc = new TextEncoder();
-  const x = enc.encode(a), y = enc.encode(b);
-  if (x.byteLength !== y.byteLength) return false;
-  if (crypto.subtle && typeof crypto.subtle.timingSafeEqual === "function") return crypto.subtle.timingSafeEqual(x, y);
-  let d = 0; for (let i = 0; i < x.length; i++) d |= x[i] ^ y[i]; return d === 0;
+  const x = enc.encode(a);
+  const y = enc.encode(b);
+  let diff = x.length ^ y.length;
+  const n = Math.max(x.length, y.length);
+  for (let i = 0; i < n; i++) diff |= (x[i] || 0) ^ (y[i] || 0);
+  return diff === 0;
 }
 
-function checkToken(request, env) {
-  if (!env.APP_ACCESS_TOKEN) return true;
-  const p = (request.headers.get("X-TyO-Token") || "").trim();
-  return p.length > 0 && safeEqual(p, env.APP_ACCESS_TOKEN.trim());
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
 }
 
-async function callGemini(model, payload, apiKey) {
-  const url = "https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(model) + ":generateContent";
-  const res = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-    body: JSON.stringify(payload)
+async function withTimeout(promise, ms) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Reintentable("tiempo agotado")), ms); })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function errorText(e) {
+  return String((e && (e.message || e.toString())) || "");
+}
+
+function isQuotaError(e) {
+  return /4006|daily free allocation|neurons? (limit|allocation)|used up your daily/i.test(errorText(e));
+}
+
+function isCapacityError(e) {
+  return /3040|capacity|temporarily|overloaded|try again/i.test(errorText(e));
+}
+
+function isFormatError(e) {
+  return /json|schema|response_format|guided|format|additional propert|invalid input|unexpected/i.test(errorText(e));
+}
+
+function left(deadline) {
+  return deadline - Date.now();
+}
+
+// ---------------------------------------------------------------------------
+// Esquemas: la app manda el estilo Gemini (type: "STRING", "OBJECT"...)
+// ---------------------------------------------------------------------------
+
+function toJsonSchema(s, depth = 0) {
+  if (!s || typeof s !== "object" || depth > 12) return {};
+  const out = {};
+  if (s.type) out.type = String(s.type).toLowerCase();
+  if (s.description) out.description = String(s.description);
+  if (Array.isArray(s.enum)) out.enum = s.enum.slice();
+  if (s.properties && typeof s.properties === "object") {
+    out.properties = {};
+    for (const [k, v] of Object.entries(s.properties)) out.properties[k] = toJsonSchema(v, depth + 1);
+    if (!out.type) out.type = "object";
+  }
+  if (Array.isArray(s.required)) out.required = s.required.filter((k) => typeof k === "string");
+  if (s.items) out.items = toJsonSchema(s.items, depth + 1);
+  return out;
+}
+
+function emptyFor(s) {
+  switch (s && s.type) {
+    case "object": return repair({}, s);
+    case "array": return [];
+    case "boolean": return false;
+    case "number":
+    case "integer": return null;
+    default: return "";
+  }
+}
+
+// Ajusta la respuesta al esquema: completa claves requeridas faltantes con valores vacíos
+// (nunca con datos inventados) y corrige tipos simples.
+function repair(v, s) {
+  const t = s && s.type;
+  if (t === "object") {
+    const obj = v && typeof v === "object" && !Array.isArray(v) ? { ...v } : {};
+    const props = s.properties || {};
+    for (const [k, ps] of Object.entries(props)) if (k in obj) obj[k] = repair(obj[k], ps);
+    for (const k of s.required || []) {
+      if (obj[k] === undefined || obj[k] === null) obj[k] = emptyFor(props[k]);
+    }
+    return obj;
+  }
+  if (t === "array") {
+    const arr = Array.isArray(v) ? v : (v === undefined || v === null || v === "" ? [] : [v]);
+    return s.items ? arr.map((x) => repair(x, s.items)) : arr;
+  }
+  if (t === "string") {
+    if (v === undefined || v === null) return "";
+    return typeof v === "string" ? v : (typeof v === "object" ? JSON.stringify(v) : String(v));
+  }
+  if (t === "boolean") return v === true || v === "true" || v === 1;
+  if (t === "number" || t === "integer") {
+    const n = Number(v);
+    return v === null || v === "" || !Number.isFinite(n) ? null : n;
+  }
+  return v;
+}
+
+// Si el modelo devolvió el contenido interno sin la envoltura (p. ej. las secciones sin "secciones"),
+// lo envuelve en la clave requerida correspondiente.
+function rewrapTopLevel(obj, schema) {
+  if (!schema || schema.type !== "object" || !obj || typeof obj !== "object") return obj;
+  const props = schema.properties || {};
+  for (const k of schema.required || []) {
+    const ps = props[k];
+    if (obj[k] !== undefined || !ps || ps.type !== "object" || !ps.properties) continue;
+    const inner = Object.keys(ps.properties);
+    const hits = Object.keys(obj).filter((x) => inner.includes(x));
+    if (hits.length && hits.length >= Math.ceil(inner.length / 2)) {
+      const wrapped = {};
+      for (const x of hits) wrapped[x] = obj[x];
+      const rest = { ...obj };
+      for (const x of hits) delete rest[x];
+      return { ...rest, [k]: wrapped };
+    }
+  }
+  return obj;
+}
+
+function hasStringProp(schema, name) {
+  return !!(schema && schema.properties && schema.properties[name] && schema.properties[name].type === "string");
+}
+
+function parseJsonLoose(text) {
+  const t = String(text || "").trim();
+  if (!t) return null;
+  const tries = [t];
+  const fenced = t.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced) tries.push(fenced[1].trim());
+  const a = t.indexOf("{");
+  const b = t.lastIndexOf("}");
+  if (a !== -1 && b > a) tries.push(t.slice(a, b + 1));
+  for (const x of tries) {
+    try {
+      const v = JSON.parse(x);
+      if (v && typeof v === "object") return v;
+    } catch (_) { /* siguiente intento */ }
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// Salida de Workers AI (los modelos devuelven formatos distintos)
+// ---------------------------------------------------------------------------
+
+function stripThinking(text) {
+  return String(text || "").replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/^\s*<think>[\s\S]*$/i, "").trim();
+}
+
+function extractOutput(out, maxTokens) {
+  let text = "";
+  let truncated = false;
+  if (typeof out === "string") {
+    text = out;
+  } else if (out && typeof out.response === "string") {
+    text = out.response;
+  } else if (out && out.response && typeof out.response === "object") {
+    text = JSON.stringify(out.response);
+  } else if (out && Array.isArray(out.choices) && out.choices[0]) {
+    const c = out.choices[0];
+    const m = c.message && c.message.content;
+    text = typeof m === "string" ? m : Array.isArray(m) ? m.map((x) => (x && x.text) || "").join("") : (c.text || "");
+    if (c.finish_reason === "length") truncated = true;
+  } else if (out && typeof out.output_text === "string") {
+    text = out.output_text;
+  } else if (out && Array.isArray(out.output)) {
+    text = out.output.flatMap((i) => (i && i.content) || []).filter((c) => c && typeof c.text === "string").map((c) => c.text).join("\n");
+  } else if (out && out.result) {
+    return extractOutput(out.result, maxTokens);
+  }
+  const used = out && out.usage && out.usage.completion_tokens;
+  if (typeof used === "number" && used >= maxTokens) truncated = true;
+  return { text: stripThinking(text), truncated };
+}
+
+// Respuesta en el formato que lee la app: candidates[0].content.parts[0].text (una sola parte).
+// «puente» dice quién respondió y si fue el respaldo (la app aún no lo muestra; queda para el futuro).
+function geminiEnvelope(text, model, meta) {
+  const m = meta || {};
+  const puente = { version: VERSION, proveedor: m.proveedor || "cloudflare-workers-ai", respaldo: !!m.respaldo };
+  if (m.motivo) puente.motivo = m.motivo;
+  const out = {
+    candidates: [{ content: { role: "model", parts: [{ text }] }, finishReason: "STOP", index: 0 }],
+    modelVersion: model,
+    puente
+  };
+  if (m.usage) out.usageMetadata = m.usage;
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Lectura de la solicitud de la app
+// ---------------------------------------------------------------------------
+
+async function readJsonBody(request) {
+  const declared = Number(request.headers.get("Content-Length") || 0);
+  if (declared > BODY_LIMIT_BYTES) throw new PuenteError(413, "El archivo es demasiado grande para el puente (máximo 8 MB). Recorta o reduce la foto.");
+  const raw = await request.text();
+  if (raw.length > BODY_LIMIT_BYTES) throw new PuenteError(413, "El archivo es demasiado grande para el puente (máximo 8 MB). Recorta o reduce la foto.");
+  try {
+    return JSON.parse(raw);
+  } catch (_) {
+    throw new PuenteError(400, "La solicitud no es JSON válido.");
+  }
+}
+
+function splitParts(body) {
+  const contents = Array.isArray(body && body.contents) ? body.contents : [];
+  const parts = contents.flatMap((c) => (c && Array.isArray(c.parts) ? c.parts : []));
+  const texts = [];
+  const images = [];
+  const audios = [];
+  for (const p of parts) {
+    if (p && typeof p.text === "string" && p.text.trim()) texts.push(p.text);
+    const inline = p && (p.inline_data || p.inlineData);
+    if (!inline) continue;
+    const mime = String(inline.mime_type || inline.mimeType || "").toLowerCase().split(";")[0].trim();
+    // Solo se revisa el inicio: recorrer varios MB gastaría el tiempo de CPU del plan gratuito.
+    const data = typeof inline.data === "string" ? inline.data.trim() : "";
+    if (!data || !/^[A-Za-z0-9+/]+=*$/.test(data.slice(0, 256))) {
+      throw new PuenteError(400, "El archivo adjunto está vacío o dañado.");
+    }
+    if (mime.startsWith("audio/") || mime === "video/mp4" || mime === "video/webm") {
+      audios.push({ mime, data });
+    } else if (IMAGE_MIME.has(mime)) {
+      images.push({ mime, data });
+    } else if (mime.startsWith("image/")) {
+      throw new PuenteError(415, "Formato de imagen no compatible (" + mime + "). Usa una foto JPG, PNG o WebP.");
+    } else {
+      throw new PuenteError(415, "Tipo de archivo no compatible (" + (mime || "desconocido") + ").");
+    }
+  }
+  return { texts, images, audios };
+}
+
+function systemText(body) {
+  const si = body && (body.systemInstruction || body.system_instruction);
+  const parts = si && Array.isArray(si.parts) ? si.parts : [];
+  return parts.map((p) => (p && typeof p.text === "string" ? p.text : "")).filter(Boolean).join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Audio → texto (Whisper)
+// ---------------------------------------------------------------------------
+
+const PROMPT_STOP = new Set(["REGLAS", "LFPDPPP", "CURP", "NSS", "RFC", "JSON", "PII", "IA", "NOM", "INAUDIBLE", "TYO", "ÚNICAMENTE"]);
+
+function whisperPrompt(sys) {
+  const found = String(sys || "").match(/\b[A-ZÁÉÍÓÚÑ][A-ZÁÉÍÓÚÑ0-9/-]{1,7}\b/g) || [];
+  const terms = unique(found.filter((w) => !PROMPT_STOP.has(w))).slice(0, 60).join(", ");
+  const base = "Dictado clínico de guardia en español de México.";
+  return (terms ? base + " Abreviaturas frecuentes: " + terms + "." : base).slice(0, 700);
+}
+
+function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function transcribe(env, audios, sys, cfg, start) {
+  const prompt = whisperPrompt(sys);
+  const texts = [];
+  let usedModel = "";
+  for (const a of audios) {
+    let done = false;
+    let lastErr = null;
+    for (let i = 0; i < cfg.audioModels.length; i++) {
+      const model = cfg.audioModels[i];
+      const deadline = attemptDeadline(start, cfg, i === cfg.audioModels.length - 1);
+      if (!deadline) break;
+      const input = model.includes("whisper-large-v3-turbo")
+        ? { audio: a.data, language: "es", initial_prompt: prompt, vad_filter: true, condition_on_previous_text: false }
+        : { audio: Array.from(base64ToBytes(a.data)) };
+      try {
+        const out = await withTimeout(env.AI.run(model, input), left(deadline));
+        const text = String((out && (out.text || (out.result && out.result.text))) || "").trim();
+        texts.push(text);
+        usedModel = model;
+        done = true;
+        break;
+      } catch (e) {
+        if (isQuotaError(e)) throw new PuenteError(429, QUOTA_MESSAGE);
+        lastErr = e;
+        console.log("puente: audio falló en " + model + ": " + errorText(e).slice(0, 120));
+      }
+    }
+    if (!done) {
+      throw new PuenteError(502, "No se pudo transcribir el audio con la IA gratuita" + (lastErr ? " (" + errorText(lastErr).slice(0, 80) + ")" : "") + ". Intenta de nuevo o usa el dictado del teléfono.");
+    }
+  }
+  return { text: texts.filter(Boolean).join("\n").trim(), model: usedModel };
+}
+
+// ---------------------------------------------------------------------------
+// Texto e imagen → respuesta (modelos de lenguaje)
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Radiografías: lectura sistemática, doble lectura y candado contra falsos negativos
+// ---------------------------------------------------------------------------
+
+const RX_GUIDE = [
+  "LECTURA SISTEMÁTICA OBLIGATORIA antes de llenar el JSON:",
+  "1) La imagen puede ser una foto de un monitor: ignora botones, textos, reglas y marcos de la interfaz; analiza solo la radiografía.",
+  "2) Identifica la proyección por la anatomía visible. Ejemplo en rodilla: en la lateral la rótula se ve de perfil por delante del fémur distal y los cóndilos se superponen; en la AP la rótula se proyecta sobre el fémur distal.",
+  "3) Revisa uno por uno TODOS los huesos visibles (ejemplo en rodilla: fémur distal, rótula, tibia proximal y peroné proximal) buscando interrupción de la cortical, líneas radiolúcidas, fragmentos óseos separados, escalones, angulación o desalineación.",
+  "4) Si ves fragmentos separados o una cortical interrumpida, descríbelo como fractura (hueso, localización, número de fragmentos y separación) aunque no estés seguro de la clasificación.",
+  "5) Escribe que no hay fractura solo después de revisar todos los huesos y comprobar que todas las corticales se ven continuas."
+].join("\n");
+
+const RX_LOCK_TEXT = "[NO IDENTIFICADA POR LA IA — ESTO NO DESCARTA FRACTURA. Revisar la placa directamente.]";
+// Mismo texto que la app v64 (así no se duplica la línea en «Limitaciones»).
+const RX_LIMIT_NEG = "La IA puede pasar por alto fracturas evidentes: un resultado negativo nunca descarta lesión.";
+const RX_LIMIT_PROY = "La proyección indicada por la IA puede ser incorrecta: verifíquela en la placa.";
+// Frases que NIEGAN una fractura ("no se observa trazo…", "sin fractura…", "trazo no evidente").
+// Se quitan del texto y, si en lo que queda se menciona una fractura, la lectura cuenta como positiva.
+const RX_NEG_PHRASE = /(\bno\s+se\s+(?:observa|observan|identifica|identifican|aprecia|aprecian|evidencia|evidencian|visualiza|visualizan|detecta|detectan)\b[^.;\n]*|\bsin\s+(?:evidencia\s+de\s+|datos\s+de\s+|signos\s+de\s+)?(?:trazo|fractura|fragment|discontinu|lesi[oó]n\s+[oó]sea)[^.;\n]*|\bausencia\s+de\b[^.;\n]*|\bno\s+hay\b[^.;\n]*|\bno\s+(?:existe|existen|presenta|presentan)\b[^.;\n]*|(?:trazo|fractura)[^.;\n]*\bno\s+(?:es\s+)?(?:evidente|visible|identificable|valorable)[^.;\n]*)/gi;
+const RX_POSITIVE = /(fractur|trazo|fragment|discontinu|conminu|avulsi|separaci[oó]n\s+de|l[ií]nea\s+radiol[uú]cida)/i;
+const RX_KEEP = /(luxaci|subluxaci|escal[oó]n|hundimiento|depresi[oó]n|intraarticular|derrame|gas|fragment|fractur|desplazad[oa]\s+\d|angulaci[oó]n\s+de\s+\d)/i;
+const RX_NEGATIVE_WORDS = /\b(no|sin|ausencia|normal(?:es)?|conservad[oa]s?|[ií]ntegr[oa]s?|congruente[s]?|adecuad[oa]s?)\b/i;
+
+function isRxSchema(schema) {
+  return !!(schema && schema.properties && schema.properties.patron_y_trazo);
+}
+
+function rxIsPositive(obj) {
+  const p = String((obj && obj.patron_y_trazo) || "");
+  const rest = p.replace(RX_NEG_PHRASE, " ");
+  return RX_POSITIVE.test(rest);
+}
+
+function pushUnique(arr, text) {
+  const list = Array.isArray(arr) ? arr.slice() : [];
+  if (!list.some((x) => String(x).trim() === text)) list.push(text);
+  return list;
+}
+
+// Se usa solo cuando ninguna lectura identificó fractura: nunca deja pasar «no hay fractura» como conclusión.
+function rxLockNegatives(obj) {
+  const out = { ...obj };
+  out.patron_y_trazo = RX_LOCK_TEXT;
+  for (const k of ["desplazamiento_y_angulacion", "compromiso_articular"]) {
+    const v = String(out[k] || "").trim();
+    if (!v || (RX_NEGATIVE_WORDS.test(v) && !RX_KEEP.test(v))) out[k] = "[NO VALORABLE POR LA IA — revisar en la placa.]";
+  }
+  out.limitaciones_o_no_valorable = pushUnique(pushUnique(out.limitaciones_o_no_valorable, RX_LIMIT_NEG), RX_LIMIT_PROY);
+  return out;
+}
+
+function rxMerge(results, schema) {
+  // results: [{ model, obj }], en orden de prioridad
+  const positives = results.filter((r) => rxIsPositive(r.obj));
+  if (positives.length) {
+    const chosen = positives[0];
+    let obj = { ...chosen.obj };
+    obj.limitaciones_o_no_valorable = pushUnique(obj.limitaciones_o_no_valorable, RX_LIMIT_PROY);
+    const negatives = results.filter((r) => !rxIsPositive(r.obj));
+    if (negatives.length) {
+      obj.limitaciones_o_no_valorable = pushUnique(obj.limitaciones_o_no_valorable, "Lecturas de IA discordantes: un modelo identificó fractura y otro no. Revisar la placa directamente.");
+    }
+    return { obj: repair(obj, schema), model: chosen.model };
+  }
+  return { obj: repair(rxLockNegatives(results[0].obj), schema), model: results[0].model };
+}
+
+async function rxDoubleRead(env, messages, opts, cfg, start) {
+  const models = cfg.rxModels;
+  const deadline = start + Math.round(cfg.budget * 0.75);
+  const minMs = minAttemptMs(cfg);
+  const settled = [];
+  const failures = [];
+  await new Promise((resolve) => {
+    let pending = models.length;
+    models.forEach((model, idx) => {
+      runChat(env, model, messages, opts, deadline, minMs)
+        .then((text) => {
+          const obj = parseJsonLoose(text);
+          if (!obj) throw new Reintentable("la respuesta no fue JSON válido");
+          settled.push({ idx, model, obj: repair(rewrapTopLevel(obj, opts.schema), opts.schema) });
+          if (rxIsPositive(settled[settled.length - 1].obj)) resolve(); // fractura identificada: no hace falta esperar
+        })
+        .catch((e) => {
+          if (e instanceof PuenteError) { failures.push(e); resolve(); return; }
+          failures.push(new Reintentable(model.split("/").pop().split("-").slice(0, 2).join("-") + ": " + errorText(e).slice(0, 70)));
+        })
+        .finally(() => { pending -= 1; if (pending === 0) resolve(); });
+    });
   });
-  const data = await res.json().catch(() => ({}));
-  return { status: res.status, ok: res.ok, data };
+  const quota = failures.find((f) => f instanceof PuenteError);
+  if (quota && !settled.length) throw quota;
+  settled.sort((a, b) => a.idx - b.idx);
+  return { results: settled, reasons: failures.filter((f) => !(f instanceof PuenteError)).map((f) => f.message) };
 }
 
-function friendlyError(status, msg) {
-  if (status === 400 && /API key/i.test(msg)) return "Clave de Gemini inválida. Crea otra en AI Studio y guárdala como Secret GEMINI_API_KEY.";
-  if (status === 403) return "Tu clave no tiene acceso a gemini-4-hydrogen (403). Revisa en AI Studio que el modelo esté disponible para tu cuenta. Detalle: " + msg;
-  if (status === 404) return "Modelo no encontrado (404). Revisa GEMINI_MODELS en wrangler.toml. Detalle: " + msg;
-  if (status === 429) return "Límite de uso de Gemini alcanzado (429). Espera un minuto e intenta de nuevo.";
-  if (status === 503) return "Gemini está saturado (503). Intenta de nuevo en unos segundos.";
-  return msg || ("Error del proveedor IA (HTTP " + status + ")");
+function buildSystem(sys, schema, wantsJson) {
+  const blocks = [sys ? sys + "\n\n" + GUARD : GUARD];
+  if (wantsJson) blocks.push("FORMATO DE SALIDA: responde únicamente con un objeto JSON válido, sin texto antes ni después y sin bloques de código.");
+  if (schema) blocks.push("El JSON debe seguir exactamente este esquema. Usa estas mismas claves e incluye todas las requeridas; las descripciones son instrucciones:\n" + JSON.stringify(schema));
+  return blocks.join("\n\n");
 }
+
+function tokenParam(model) {
+  return /gemma-4|kimi/.test(model) ? "max_completion_tokens" : "max_tokens";
+}
+
+async function runChat(env, model, messages, opts, deadline, minMs) {
+  const base = { messages, temperature: opts.temperature };
+  base[tokenParam(model)] = opts.maxTokens;
+  // Gemma 4 razona antes de responder; para redactar o extraer datos no hace falta y solo agrega espera.
+  if (/gemma-4/.test(model)) base.chat_template_kwargs = { enable_thinking: false };
+  if (/kimi/.test(model)) base.reasoning_effort = "low";
+  const withFormat = opts.schema
+    ? { ...base, response_format: { type: "json_schema", json_schema: opts.schema } }
+    : opts.wantsJson ? { ...base, response_format: { type: "json_object" } } : base;
+
+  let input = withFormat;
+  let capacityRetried = false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (left(deadline) < minMs) throw new Reintentable("tiempo agotado");
+    try {
+      const out = await withTimeout(env.AI.run(model, input), left(deadline));
+      const { text, truncated } = extractOutput(out, opts.maxTokens);
+      if (truncated) throw new Reintentable("respuesta incompleta");
+      return text;
+    } catch (e) {
+      if (e instanceof Reintentable) throw e;
+      if (isQuotaError(e)) throw new PuenteError(429, QUOTA_MESSAGE);
+      if (input !== base && isFormatError(e)) { input = base; continue; } // sin modo JSON; el esquema va en las instrucciones
+      if (!capacityRetried && isCapacityError(e)) { capacityRetried = true; await sleep(700); continue; }
+      throw new Reintentable(errorText(e).slice(0, 120) || "error del modelo");
+    }
+  }
+  throw new Reintentable("sin respuesta");
+}
+
+// Lee y valida la solicitud una sola vez (antes de gastar cualquier llamada a la IA).
+function prepare(body) {
+  const gen = (body && body.generationConfig) || {};
+  const schema = gen.responseSchema ? toJsonSchema(gen.responseSchema) : null;
+  const wantsJson = gen.responseMimeType === "application/json" || !!schema;
+  const temperature = Math.min(Math.max(Number.isFinite(Number(gen.temperature)) ? Number(gen.temperature) : 0.1, 0), 1);
+  const sys = systemText(body);
+  const { texts, images, audios } = splitParts(body);
+  if (!texts.length && !images.length && !audios.length) {
+    throw new PuenteError(400, "La solicitud no trae texto, imagen ni audio.");
+  }
+  return { body, gen, schema, wantsJson, temperature, sys, texts, images, audios, rx: images.length > 0 && isRxSchema(schema) };
+}
+
+function hasAI(env) {
+  return !!(env && env.AI && typeof env.AI.run === "function");
+}
+
+async function generate(body, env, start) {
+  const cfg = config(env);
+  const ctx = prepare(body);
+  const gem = geminiConfig(env);
+  const ai = hasAI(env);
+  let motivo = "";
+
+  if (gem.usable) {
+    const pausa = geminiPaused(env);
+    if (pausa) {
+      motivo = pausa;
+    } else {
+      try {
+        return await geminiGenerate(ctx, gem, cfg, start, ai);
+      } catch (e) {
+        // Cualquier falla de Gemini (incluso una inesperada) pasa al respaldo en lugar de cortar la nota.
+        const f = e instanceof GeminiFallo ? e : new GeminiFallo("otro", "error inesperado con Gemini");
+        if (!(e instanceof GeminiFallo)) console.log("puente: error inesperado con Gemini: " + errorText(e).slice(0, 120));
+        motivo = f.motivo;
+        geminiPause(env, f);
+        console.log("puente: Gemini falló (" + f.kind + "): " + motivo + " → respaldo Cloudflare");
+      }
+    }
+  }
+
+  if (!ai) {
+    if (gem.usable) throw new PuenteError(502, "Gemini no respondió (" + motivo + ") y el puente no tiene respaldo: agrega el enlace de Workers AI llamado AI.");
+    throw new PuenteError(503, "Falta el enlace de Workers AI llamado AI en el Worker (Settings → Bindings).");
+  }
+
+  // El respaldo usa el tiempo que queda, con sus mismas proporciones (doble lectura, modelo de respaldo…).
+  const start2 = Date.now();
+  const cfg2 = { ...cfg, budget: Math.max(0, cfg.budget - (start2 - start)) };
+  const meta = { proveedor: "cloudflare-workers-ai", respaldo: !!motivo, motivo };
+  try {
+    return await generateCloudflare(ctx, env, cfg2, start2, meta);
+  } catch (e) {
+    if (e instanceof PuenteError && motivo) e.gemini = motivo;
+    throw e;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Gemini (solo si GEMINI_ACTIVO = "si" y existe el secreto GEMINI_API_KEY)
+// ---------------------------------------------------------------------------
+
+class GeminiFallo extends Error {
+  constructor(kind, motivo, status) {
+    super(motivo);
+    this.kind = kind;
+    this.motivo = motivo;
+    this.status = status || 0;
+  }
+}
+
+function geminiConfig(env) {
+  const e = env || {};
+  const activo = /^(si|sí|true|1|on|yes)$/i.test(String(e.GEMINI_ACTIVO || "").trim());
+  const key = String(e.GEMINI_API_KEY || "").trim();
+  // GEMINI_MODELS era la variable del puente v3.0; se respeta si GEMINI_MODELO no existe.
+  const pedido = String(e.GEMINI_MODELO || "").trim() || String(e.GEMINI_MODELS || "").split(",")[0].trim();
+  const modelo = /^[a-z0-9][a-z0-9.\-]{2,60}$/i.test(pedido) ? pedido : GEMINI_DEFAULT_MODEL;
+  const t = Number.parseInt(e.GEMINI_TIMEOUT_MS, 10);
+  const timeoutMs = Number.isFinite(t) ? Math.min(Math.max(t, 1000), 35_000) : GEMINI_TIMEOUT_MS;
+  return { activo, key, clave: !!key, modelo, usable: activo && !!key, timeoutMs };
+}
+
+function geminiName(id) {
+  return String(id || "").split("-").map((w) => (w ? w[0].toUpperCase() + w.slice(1) : w)).join(" ");
+}
+
+// Pausa por Worker: se guarda junto al objeto env (en pruebas cada env es independiente).
+const geminiPauses = new WeakMap();
+
+function geminiPaused(env) {
+  const p = env && typeof env === "object" ? geminiPauses.get(env) : null;
+  if (!p) return "";
+  if (Date.now() >= p.until) { geminiPauses.delete(env); return ""; }
+  return p.motivo + " (en pausa " + Math.ceil((p.until - Date.now()) / 1000) + " s)";
+}
+
+function geminiPause(env, fallo) {
+  if (!env || typeof env !== "object") return;
+  const s = GEMINI_PAUSE_S[fallo.kind] || 0;
+  if (s > 0) geminiPauses.set(env, { until: Date.now() + s * 1000, motivo: fallo.motivo });
+}
+
+function geminiClassify(status, raw, modelo) {
+  let msg = "";
+  let st = "";
+  try {
+    const d = JSON.parse(raw);
+    msg = String((d && d.error && d.error.message) || "");
+    st = String((d && d.error && d.error.status) || "");
+  } catch (_) {
+    msg = String(raw || "").slice(0, 200);
+  }
+  const all = msg + " " + st;
+  const corto = msg.replace(/\s+/g, " ").slice(0, 90);
+  if (/limit:\s*0\b|not available (?:on|in) the free tier|paid tier|enable billing|billing (?:is )?(?:not enabled|required)|requires billing/i.test(all)) {
+    return new GeminiFallo("pago", geminiName(modelo) + " requiere el plan de pago de Gemini (facturación no activa)", status);
+  }
+  if (status === 429 || /RESOURCE_EXHAUSTED/i.test(st)) {
+    const dia = /per\s*day|PerDay|daily/i.test(all);
+    return new GeminiFallo(dia ? "cuota_dia" : "cuota", dia ? "límite diario de Gemini (429)" : "límite de uso de Gemini (429)", status);
+  }
+  if (status === 400 && /thinking/i.test(msg)) return new GeminiFallo("pensamiento", "Gemini rechazó el ajuste de razonamiento", status);
+  if (status === 401 || /API[ _]?key|API_KEY_INVALID|UNAUTHENTICATED/i.test(all)) {
+    return new GeminiFallo("clave", "clave de Gemini inválida (revisa el secreto GEMINI_API_KEY)", status);
+  }
+  if (status === 404 || /NOT_FOUND/i.test(st) || /is not found|not supported/i.test(msg)) {
+    return new GeminiFallo("modelo", "modelo " + modelo + " no disponible (" + (status || 404) + ")", status);
+  }
+  if (status === 403 || /PERMISSION_DENIED/i.test(st)) {
+    return new GeminiFallo("permiso", "la clave no tiene acceso a " + modelo + " (403)" + (corto ? ": " + corto : ""), status);
+  }
+  if (status >= 500) return new GeminiFallo("saturado", "Gemini saturado o caído (" + status + ")", status);
+  return new GeminiFallo("otro", "error de Gemini (" + status + ")" + (corto ? ": " + corto : ""), status);
+}
+
+function geminiPayload(ctx, opts) {
+  const gen = { ...(ctx.gen || {}) };
+  for (const k of GEMINI_SAMPLING) delete gen[k]; // obsoletos en Gemini 4 (hoy se ignoran; después darán error)
+  delete gen.thinkingConfig;
+  delete gen.thinking_config;
+  if (!opts.noThink) gen.thinkingConfig = { thinkingLevel: ctx.rx ? GEMINI_THINK.rx : GEMINI_THINK.texto };
+  const payload = { contents: ctx.body.contents, generationConfig: gen };
+  if (ctx.sys) payload.systemInstruction = { parts: [{ text: ctx.sys }] };
+  return payload;
+}
+
+async function geminiFetch(gem, payload, ms) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), ms);
+  try {
+    let res;
+    let raw;
+    try {
+      res = await fetch(GEMINI_URL + encodeURIComponent(gem.modelo) + ":generateContent", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": gem.key },
+        body: JSON.stringify(payload),
+        signal: ctrl.signal
+      });
+      raw = await res.text();
+    } catch (e) {
+      if (ctrl.signal.aborted || (e && e.name === "AbortError")) throw new GeminiFallo("tiempo", "Gemini tardó más de " + Math.round(ms / 1000) + " s");
+      throw new GeminiFallo("red", "no se pudo contactar a Gemini");
+    }
+    if (!res.ok) throw geminiClassify(res.status, raw, gem.modelo);
+    try {
+      return JSON.parse(raw);
+    } catch (_) {
+      throw new GeminiFallo("otro", "respuesta ilegible de Gemini");
+    }
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function geminiText(data) {
+  const block = data && data.promptFeedback && data.promptFeedback.blockReason;
+  if (block) throw new GeminiFallo("bloqueada", "Gemini bloqueó la solicitud (" + block + ")");
+  const c = data && Array.isArray(data.candidates) ? data.candidates[0] : null;
+  if (!c) throw new GeminiFallo("vacia", "respuesta vacía de Gemini");
+  const parts = c.content && Array.isArray(c.content.parts) ? c.content.parts : [];
+  const text = parts.filter((p) => p && !p.thought && typeof p.text === "string").map((p) => p.text).join("").trim();
+  const fr = String(c.finishReason || "");
+  if (fr === "MAX_TOKENS") throw new GeminiFallo("incompleta", "respuesta de Gemini incompleta (límite de tokens)");
+  if (fr && !/^(STOP|FINISH_REASON_UNSPECIFIED)$/.test(fr)) throw new GeminiFallo("bloqueada", "Gemini no terminó la respuesta (" + fr + ")");
+  if (!text) throw new GeminiFallo("vacia", "respuesta vacía de Gemini");
+  return text;
+}
+
+async function geminiGenerate(ctx, gem, cfg, start, ai) {
+  // Si hay respaldo se le reserva tiempo; si no, Gemini puede usar casi todo el presupuesto.
+  const reserve = ai ? Math.min(GEMINI_RESERVE_MS, Math.round(cfg.budget * 0.3)) : 1000;
+  const cap = Math.min(gem.timeoutMs, cfg.budget - reserve);
+  const deadline = start + cap;
+  let noThink = false;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const ms = deadline - Date.now();
+    if (ms < 1000) throw new GeminiFallo("tiempo", "sin tiempo para Gemini");
+    let data;
+    try {
+      data = await geminiFetch(gem, geminiPayload(ctx, { noThink }), ms);
+    } catch (e) {
+      if (e instanceof GeminiFallo && e.kind === "pensamiento" && !noThink) { noThink = true; continue; }
+      throw e;
+    }
+    let text = geminiText(data);
+    if (ctx.wantsJson) {
+      let obj = parseJsonLoose(text);
+      if (!obj) throw new GeminiFallo("json", "Gemini no devolvió JSON válido");
+      if (ctx.schema) obj = repair(rewrapTopLevel(obj, ctx.schema), ctx.schema);
+      if (ctx.rx) obj = rxMerge([{ model: gem.modelo, obj }], ctx.schema).obj; // mismo candado que Cloudflare
+      text = JSON.stringify(obj);
+    }
+    return geminiEnvelope(text, String((data && data.modelVersion) || gem.modelo), {
+      proveedor: "google-gemini",
+      usage: data && data.usageMetadata
+    });
+  }
+  throw new GeminiFallo("otro", "Gemini no respondió");
+}
+
+// «Probar conexión»: una pregunta mínima para saber si Gemini contesta de verdad (clave, cuota, facturación).
+async function geminiPing(env, gem) {
+  const t0 = Date.now();
+  const payload = {
+    contents: [{ role: "user", parts: [{ text: "Responde únicamente con la palabra OK." }] }],
+    generationConfig: { thinkingConfig: { thinkingLevel: GEMINI_THINK.texto } }
+  };
+  try {
+    let data;
+    try {
+      data = await geminiFetch(gem, payload, GEMINI_PING_MS);
+    } catch (e) {
+      if (!(e instanceof GeminiFallo) || e.kind !== "pensamiento") throw e;
+      data = await geminiFetch(gem, { contents: payload.contents }, GEMINI_PING_MS);
+    }
+    geminiText(data);
+    geminiPauses.delete(env);
+    return { ok: true, ms: Date.now() - t0 };
+  } catch (e) {
+    if (!(e instanceof GeminiFallo)) return { ok: false, motivo: "error inesperado" };
+    geminiPause(env, e);
+    return { ok: false, motivo: e.motivo };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Cloudflare Workers AI (respaldo, o IA principal con Gemini apagado)
+// ---------------------------------------------------------------------------
+
+async function generateCloudflare(ctx, env, cfg, start, meta) {
+  const { schema, wantsJson, temperature, sys, images, audios } = ctx;
+  const texts = ctx.texts.slice();
+  const env_ = (text, model) => geminiEnvelope(text, model, meta);
+
+  if (audios.length) {
+    const t = await transcribe(env, audios, sys, cfg, start);
+    // Dictado: se devuelve la transcripción literal, sin pasar por otro modelo que pueda reescribirla.
+    if (!images.length && (!schema || hasStringProp(schema, "transcripcion"))) {
+      if (!schema) return env_(t.text, t.model);
+      const obj = repair({ transcripcion: t.text, segmentos_inaudibles: [], alerta_pii_en_audio: false }, schema);
+      return env_(JSON.stringify(obj), t.model);
+    }
+    texts.push("Transcripción automática del audio:\n" + (t.text || "[sin voz legible]"));
+  }
+
+  const userText = texts.join("\n\n") || "Analiza la imagen.";
+  const userContent = images.length
+    ? [{ type: "text", text: userText }, ...images.map((im) => ({ type: "image_url", image_url: { url: "data:" + im.mime + ";base64," + im.data } }))]
+    : userText;
+  const messages = [
+    { role: "system", content: buildSystem(sys, schema, wantsJson) },
+    { role: "user", content: userContent }
+  ];
+
+  let models = images.length ? cfg.visionModels : cfg.textModels;
+  const maxTokens = images.length ? Math.min(cfg.maxTokens, VISION_MAX_TOKENS) : cfg.maxTokens;
+  const reasons = [];
+  const rx = ctx.rx;
+
+  if (rx) {
+    messages[0].content = buildSystem(sys + "\n\n" + RX_GUIDE, schema, wantsJson);
+    const dbl = await rxDoubleRead(env, messages, { schema, wantsJson, temperature, maxTokens }, cfg, start);
+    if (dbl.results.length) {
+      const merged = rxMerge(dbl.results, schema);
+      return env_(JSON.stringify(merged.obj), merged.model);
+    }
+    reasons.push(...dbl.reasons);
+    // Ninguna lectura respondió: último intento con el modelo de respaldo de fotos.
+    models = cfg.visionModels.filter((m) => !cfg.rxModels.includes(m));
+  }
+
+  for (let i = 0; i < models.length; i++) {
+    const model = models[i];
+    const deadline = attemptDeadline(start, cfg, i === models.length - 1);
+    if (!deadline) break;
+    try {
+      const text = await runChat(env, model, messages, { schema, wantsJson, temperature, maxTokens }, deadline, minAttemptMs(cfg));
+      if (wantsJson) {
+        let obj = parseJsonLoose(text);
+        if (!obj) throw new Reintentable("la respuesta no fue JSON válido");
+        if (schema) obj = repair(rewrapTopLevel(obj, schema), schema);
+        if (rx) obj = rxMerge([{ model, obj }], schema).obj;
+        return env_(JSON.stringify(obj), model);
+      }
+      if (!text) throw new Reintentable("respuesta vacía");
+      return env_(text, model);
+    } catch (e) {
+      if (e instanceof PuenteError) throw e;
+      reasons.push(model.split("/").pop().split("-").slice(0, 2).join("-") + ": " + errorText(e).slice(0, 70));
+      console.log("puente: falló " + model + ": " + reasons[reasons.length - 1]);
+    }
+  }
+  throw new PuenteError(502, "La IA gratuita no pudo completar la solicitud" + (reasons.length ? " (" + reasons.join(" / ") + ")" : "") + ". Intenta de nuevo en unos segundos.");
+}
+
+// ---------------------------------------------------------------------------
+// Estado (botón «Probar conexión»)
+// ---------------------------------------------------------------------------
+
+// La app muestra «provider» y los modelos en una línea debajo de «Puente Backend listo».
+async function health(env) {
+  const cfg = config(env);
+  const gem = geminiConfig(env);
+  const ai = hasAI(env);
+  const gemini = { activo: gem.activo, clave: gem.clave, modelo: gem.modelo };
+  let provider = "Cloudflare Workers AI (plan gratuito; Gemini apagado)";
+  let gemOk = false;
+  if (gem.activo && !gem.clave) {
+    provider = "Cloudflare Workers AI (plan gratuito; Gemini activado pero falta el secreto GEMINI_API_KEY)";
+  } else if (gem.usable) {
+    const r = await geminiPing(env, gem);
+    gemini.responde = r.ok;
+    if (r.ok) {
+      gemOk = true;
+      gemini.ms = r.ms;
+      provider = geminiName(gem.modelo) + " ✓ con respaldo Cloudflare Workers AI";
+      if (!ai) provider = geminiName(gem.modelo) + " ✓ (sin respaldo: falta el enlace AI)";
+    } else {
+      gemini.motivo = r.motivo;
+      provider = "Cloudflare Workers AI (plan gratuito; " + geminiName(gem.modelo) + " no responde: " + r.motivo + ")";
+    }
+  }
+  const pre = (list) => (gem.usable ? unique([gem.modelo, ...list]) : list);
+  return {
+    ok: true,
+    service: SERVICE,
+    version: VERSION,
+    provider,
+    keyConfigured: ai || gemOk,
+    tokenProtected: true,
+    originsRestricted: configuredOrigins(env).length > 0,
+    gemini,
+    models: { texto: pre(cfg.textModels), imagen: pre(cfg.visionModels), radiografia: pre(cfg.rxModels), audio: pre(cfg.audioModels) }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Entrada
+// ---------------------------------------------------------------------------
 
 export default {
   async fetch(request, env) {
-    const cors = buildCors(request, env);
+    const { origin, allowed } = originCheck(request, env);
+    const cors = corsHeaders(allowed ? origin : null);
+    if (!allowed) return json({ error: "Origen no autorizado. Agrega la dirección de tu app en ALLOWED_ORIGINS." }, 403, cors);
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
-    if (!originAllowed(request, env)) return json({ ok: false, error: "Origen no permitido." }, 403, cors);
-    if (!checkToken(request, env)) return json({ ok: false, error: "Token inválido o faltante (X-TyO-Token)." }, 401, cors);
 
-    const models = getModels(env);
-
-    if (request.method === "GET") {
-      return json({
-        ok: true,
-        service: "tyo-assist-proxy",
-        version: WORKER_VERSION,
-        provider: "Google Gemini",
-        keyConfigured: Boolean(env.GEMINI_API_KEY),
-        tokenProtected: Boolean(env.APP_ACCESS_TOKEN),
-        models: { texto: models, imagen: models, radiografia: models, audio: models },
-        specialties: Object.keys(SPECIALTY_PROMPTS)
-      }, 200, cors);
-    }
-
-    if (request.method !== "POST") return json({ ok: false, error: "Método no permitido." }, 405, cors);
-    if (!env.GEMINI_API_KEY) return json({ ok: false, error: "GEMINI_API_KEY no configurada en el Worker." }, 500, cors);
-
-    const len = Number(request.headers.get("Content-Length") || 0);
-    if (len > MAX_BODY_BYTES) return json({ ok: false, error: "Archivo demasiado grande. Recorta la foto o el audio." }, 413, cors);
-
-    let body;
-    try { body = await request.json(); } catch { return json({ ok: false, error: "JSON inválido." }, 400, cors); }
-
-    const specialty = SPECIALTY_PROMPTS[body.specialty] ? body.specialty : "tyo";
-    const contents = Array.isArray(body.contents)
-      ? body.contents
-      : [{ role: "user", parts: [{ text: String(body.prompt || body.payload || "") }] }];
-    const customSystem = typeof body.systemInstruction === "string"
-      ? body.systemInstruction
-      : ((body.systemInstruction && body.systemInstruction.parts) || []).map((p) => p.text || "").join(NL);
-
-    const payload = {
-      systemInstruction: { parts: [{ text: [SPECIALTY_PROMPTS[specialty], customSystem].filter(Boolean).join(NL + NL) }] },
-      contents
-    };
-    // Gemini 4: se usa la configuración por defecto del modelo; solo se reenvía la de la app si la manda.
-    if (body.generationConfig) payload.generationConfig = body.generationConfig;
-    if (body.safetySettings) payload.safetySettings = body.safetySettings;
-
-    let last = null;
-    for (const model of models) {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          const r = await callGemini(model, payload, env.GEMINI_API_KEY);
-          if (r.ok) {
-            const c = r.data && r.data.candidates && r.data.candidates[0];
-            const parts = (c && c.content && c.content.parts) || [];
-            const text = parts.filter((p) => !p.thought).map((p) => p.text || "").join("");
-            return json({ ...r.data, ok: true, model, specialty, text }, 200, cors, { "X-TyO-Model": model });
-          }
-          last = r;
-          if (attempt === 0 && RETRY_SAME_MODEL.has(r.status)) { await sleep(1200); continue; }
-          break;
-        } catch (err) {
-          last = { status: 502, data: { error: { message: "Fallo al contactar Gemini: " + err.message } } };
-          break;
-        }
+    const start = Date.now();
+    try {
+      // Se ignoran espacios y saltos de línea invisibles al inicio o al final (la app también los quita).
+      const expected = String((env && env.APP_ACCESS_TOKEN) || "").trim();
+      if (expected.length < MIN_TOKEN_LENGTH) {
+        throw new PuenteError(503, "Falta configurar el secreto APP_ACCESS_TOKEN en el Worker (mínimo 16 caracteres).");
       }
-      if (!last || !TRY_NEXT_MODEL.has(last.status)) break;
+      if (!safeEqual(String(request.headers.get("X-TyO-Token") || "").trim(), expected)) {
+        throw new PuenteError(401, "Token incorrecto o faltante. Debe ser idéntico en ⚙️ Ajustes de la app y en el secreto APP_ACCESS_TOKEN de Cloudflare.");
+      }
+      if (request.method === "GET") return json(await health(env), 200, cors);
+      if (request.method !== "POST") throw new PuenteError(405, "Método no permitido.");
+      if (!hasAI(env) && !geminiConfig(env).usable) {
+        throw new PuenteError(503, "Falta el enlace de Workers AI llamado AI en el Worker (Settings → Bindings).");
+      }
+      const body = await readJsonBody(request);
+      return json(await generate(body, env, start), 200, cors);
+    } catch (err) {
+      const e = err instanceof PuenteError ? err : new PuenteError(500, "Error interno del puente.");
+      if (!(err instanceof PuenteError)) console.log("puente: error interno: " + errorText(err).slice(0, 120));
+      const out = { error: e.message };
+      if (e.gemini) out.gemini = e.gemini; // por qué no respondió Gemini antes del respaldo
+      return json(out, e.status, cors);
     }
-    const status = (last && last.status) || 502;
-    const raw = (last && last.data && last.data.error && last.data.error.message) || "";
-    return json({ ok: false, error: friendlyError(status, raw), model: models[0] }, status, cors);
   }
 };

@@ -323,7 +323,7 @@ test("si ambos modelos se cuelgan → 502 antes de que la app corte, nombrando q
 test("«Probar conexión» informa también los modelos de fotos", async () => {
   const res = await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: APP, "X-TyO-Token": TOKEN } }), env(fakeAI(() => ({}))));
   const d = await res.json();
-  assert.equal(d.version, "29.2");
+  assert.equal(d.version, "30");
   assert.deepEqual(d.models.radiografia, ["@cf/meta/llama-4-scout-17b-16e-instruct", "@cf/moonshotai/kimi-k2.5"]);
   assert.deepEqual(d.models.imagen, ["@cf/meta/llama-4-scout-17b-16e-instruct", "@cf/google/gemma-4-26b-a4b-it"]);
 });
@@ -557,4 +557,372 @@ test("el puente no modifica nada si la app pide texto libre (sin JSON)", async (
   const body = { contents: [{ parts: [{ text: "pulir esto" }] }], generationConfig: { temperature: 0.2 } };
   assert.equal(await comoLaApp(await worker.fetch(post(body), env(ai))), "Texto pulido.");
   assert.equal(ai.calls[0].input.response_format, undefined);
+});
+
+// ---------------------------------------------------------------------------
+// v30: Gemini primero (si está activado) y respaldo de Cloudflare
+// ---------------------------------------------------------------------------
+
+const GKEY = "clave-de-prueba-gemini-123";
+const GURL = "https://generativelanguage.googleapis.com/v1beta/models/";
+
+// Gemini simulado: reemplaza fetch global durante la prueba. handler(model, payload, n, req) → { status, body } | "colgar"
+async function conGemini(handler, fn) {
+  const real = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    assert.ok(u.startsWith(GURL), "el puente solo debe llamar a Gemini: " + u);
+    const model = decodeURIComponent(u.slice(GURL.length).split(":")[0]);
+    const payload = JSON.parse(init.body);
+    calls.push({ url: u, model, payload, headers: init.headers });
+    const r = await handler(model, payload, calls.length, init);
+    if (r === "colgar") {
+      return new Promise((_, reject) => {
+        const s = init.signal;
+        if (s) s.addEventListener("abort", () => { const e = new Error("aborted"); e.name = "AbortError"; reject(e); });
+      });
+    }
+    if (r === "red") throw new TypeError("fetch failed");
+    const body = typeof r.body === "string" ? r.body : JSON.stringify(r.body);
+    return new Response(body, { status: r.status || 200, headers: { "Content-Type": "application/json" } });
+  };
+  try {
+    return await fn(calls);
+  } finally {
+    globalThis.fetch = real;
+  }
+}
+
+function gOk(text, extra = {}) {
+  return { status: 200, body: { candidates: [{ content: { role: "model", parts: [{ text }] }, finishReason: "STOP", index: 0 }], modelVersion: "gemini-4-hydrogen", usageMetadata: { promptTokenCount: 120, candidatesTokenCount: 40, totalTokenCount: 160 }, ...extra } };
+}
+function gErr(status, message, st) {
+  return { status, body: { error: { code: status, message, status: st || "" } } };
+}
+function envG(ai, extra = {}) {
+  return env(ai, { GEMINI_ACTIVO: "si", GEMINI_API_KEY: GKEY, ...extra });
+}
+const NOTA_OK = JSON.stringify({ secciones: { s_8_1_1: "Dolor en tobillo derecho.", s_8_1_2: "[NO REFERIDO]" }, abreviaturas_expandidas: [] });
+const cfNota = () => fakeAI(() => ({ response: JSON.stringify({ secciones: { s_8_1_1: "Respaldo CF.", s_8_1_2: "[NO REFERIDO]" } }) }));
+
+test("v30: con GEMINI_ACTIVO = \"no\" (o sin la variable) nunca llama a Google aunque exista la clave", async () => {
+  await conGemini(() => { throw new Error("no debería llamar a Gemini"); }, async (calls) => {
+    for (const extra of [{ GEMINI_API_KEY: GKEY }, { GEMINI_API_KEY: GKEY, GEMINI_ACTIVO: "no" }]) {
+      const ai = cfNota();
+      const res = await worker.fetch(post(solicitudNota()), env(ai, extra));
+      const data = await res.clone().json();
+      assert.equal(JSON.parse(await comoLaApp(res)).secciones.s_8_1_1, "Respaldo CF.");
+      assert.equal(data.puente.proveedor, "cloudflare-workers-ai");
+      assert.equal(data.puente.respaldo, false);
+      assert.equal(ai.calls.length, 1);
+    }
+    assert.equal(calls.length, 0);
+  });
+});
+
+test("v30: nota con Gemini → Hydrogen, sin temperature, razonamiento bajo, esquema y sistema intactos; Cloudflare no se usa", async () => {
+  await conGemini(() => gOk(NOTA_OK), async (calls) => {
+    const ai = cfNota();
+    const res = await worker.fetch(post(solicitudNota()), envG(ai));
+    const data = await res.clone().json();
+    const obj = JSON.parse(await comoLaApp(res));
+    assert.equal(obj.secciones.s_8_1_1, "Dolor en tobillo derecho.");
+    assert.equal(data.candidates[0].content.parts.length, 1, "una sola parte (la app lee parts[0])");
+    assert.equal(data.puente.proveedor, "google-gemini");
+    assert.equal(data.puente.respaldo, false);
+    assert.equal(data.usageMetadata.totalTokenCount, 160);
+    assert.equal(ai.calls.length, 0);
+    assert.equal(calls.length, 1);
+    const c = calls[0];
+    assert.equal(c.model, "gemini-4-hydrogen");
+    assert.ok(c.url.endsWith(":generateContent"));
+    assert.equal(c.headers["x-goog-api-key"], GKEY);
+    assert.equal(c.payload.generationConfig.temperature, undefined);
+    assert.deepEqual(c.payload.generationConfig.thinkingConfig, { thinkingLevel: "low" });
+    assert.equal(c.payload.generationConfig.responseMimeType, "application/json");
+    assert.deepEqual(c.payload.generationConfig.responseSchema, ESQUEMA_NOTA, "esquema en el formato de Gemini, sin convertir");
+    assert.equal(c.payload.systemInstruction.parts[0].text, "Eres auditor NOM-004.");
+    assert.equal(c.payload.model, undefined, "el modelo que manda la app se ignora");
+    assert.deepEqual(c.payload.contents, solicitudNota().contents);
+    assert.doesNotMatch(JSON.stringify(data), new RegExp(GKEY), "la clave nunca vuelve a la app");
+  });
+});
+
+test("v30: si Gemini omite claves o la envoltura, se repara igual que con Cloudflare", async () => {
+  await conGemini(() => gOk("```json\n{\"s_8_1_1\": \"Dolor.\"}\n```"), async () => {
+    const obj = JSON.parse(await comoLaApp(await worker.fetch(post(solicitudNota()), envG(cfNota()))));
+    assert.deepEqual(obj.secciones, { s_8_1_1: "Dolor.", s_8_1_2: "" });
+  });
+});
+
+test("v30: partes de «pensamiento» o divididas → la app recibe solo el texto final en una parte", async () => {
+  const body = { candidates: [{ content: { parts: [{ text: "razonando…", thought: true }, { text: "Nota " }, { text: "final." }] }, finishReason: "STOP" }] };
+  await conGemini(() => ({ status: 200, body }), async () => {
+    const res = await worker.fetch(post({ contents: [{ parts: [{ text: "Redacta." }] }] }), envG(cfNota()));
+    assert.equal(await comoLaApp(res), "Nota final.");
+  });
+});
+
+test("v30: Gemini 429 → responde Cloudflare en la misma solicitud y Gemini queda en pausa 60 s", async () => {
+  await conGemini(() => gErr(429, "Resource has been exhausted (e.g. check quota).", "RESOURCE_EXHAUSTED"), async (calls) => {
+    const e = envG(cfNota());
+    const res = await worker.fetch(post(solicitudNota()), e);
+    const data = await res.clone().json();
+    assert.equal(JSON.parse(await comoLaApp(res)).secciones.s_8_1_1, "Respaldo CF.");
+    assert.equal(data.puente.respaldo, true);
+    assert.match(data.puente.motivo, /429/);
+    const res2 = await worker.fetch(post(solicitudNota()), e);
+    const d2 = await res2.clone().json();
+    assert.equal(res2.status, 200);
+    assert.match(d2.puente.motivo, /en pausa/);
+    assert.equal(calls.length, 1, "durante la pausa no se vuelve a intentar Gemini");
+  });
+});
+
+test("v30: «limit: 0» o modelo solo de pago → respaldo y aviso claro de facturación", async () => {
+  await conGemini(() => gErr(429, "Quota exceeded for metric: generate_content_free_tier_requests, limit: 0, model: gemini-4-neon", "RESOURCE_EXHAUSTED"), async () => {
+    const res = await worker.fetch(post(solicitudNota()), envG(cfNota(), { GEMINI_MODELO: "gemini-4-neon" }));
+    const data = await res.clone().json();
+    await comoLaApp(res);
+    assert.match(data.puente.motivo, /Gemini 4 Neon requiere el plan de pago/);
+  });
+});
+
+test("v30: si Gemini rechaza el ajuste de razonamiento, reintenta sin él (sin pasar al respaldo)", async () => {
+  await conGemini((m, payload, n) => (n === 1 ? gErr(400, "Thinking level is not supported for this model.", "INVALID_ARGUMENT") : gOk(NOTA_OK)), async (calls) => {
+    const ai = cfNota();
+    const res = await worker.fetch(post(solicitudNota()), envG(ai));
+    assert.equal(JSON.parse(await comoLaApp(res)).secciones.s_8_1_1, "Dolor en tobillo derecho.");
+    assert.equal(calls.length, 2);
+    assert.ok(calls[0].payload.generationConfig.thinkingConfig);
+    assert.equal(calls[1].payload.generationConfig.thinkingConfig, undefined);
+    assert.equal(ai.calls.length, 0);
+  });
+});
+
+test("v30: Gemini 503 o sin red → respaldo, sin pausa (la siguiente nota vuelve a intentar Gemini)", async () => {
+  let n = 0;
+  await conGemini(() => (++n === 1 ? gErr(503, "The model is overloaded.", "UNAVAILABLE") : n === 2 ? "red" : gOk(NOTA_OK)), async (calls) => {
+    const e = envG(cfNota());
+    for (const motivo of [/saturado/, /contactar/]) {
+      const d = await (await worker.fetch(post(solicitudNota()), e)).json();
+      assert.equal(d.puente.respaldo, true);
+      assert.match(d.puente.motivo, motivo);
+    }
+    const d3 = await (await worker.fetch(post(solicitudNota()), e)).json();
+    assert.equal(d3.puente.proveedor, "google-gemini");
+    assert.equal(calls.length, 3);
+  });
+});
+
+test("v30: si Gemini se queda colgado, el respaldo alcanza a responder antes de que la app corte", async () => {
+  await conGemini(() => "colgar", async () => {
+    const t0 = Date.now();
+    const res = await worker.fetch(post(solicitudNota()), envG(cfNota(), { GEMINI_TIMEOUT_MS: "1500", TIME_BUDGET_MS: "6000" }));
+    const data = await res.clone().json();
+    assert.equal(JSON.parse(await comoLaApp(res)).secciones.s_8_1_1, "Respaldo CF.");
+    assert.match(data.puente.motivo, /tardó/);
+    assert.ok(Date.now() - t0 < 3500, "no espera de más");
+  });
+});
+
+test("v30: aunque se pida más tiempo para Gemini, siempre queda tiempo para el respaldo", async () => {
+  // Tope = mín(GEMINI_TIMEOUT_MS, presupuesto − reserva); reserva = mín(12 s, 30 %). Con 40 s reales: Gemini corta a los 25 s.
+  await conGemini(() => "colgar", async () => {
+    const t0 = Date.now();
+    const res = await worker.fetch(post(solicitudNota()), envG(cfNota(), { GEMINI_TIMEOUT_MS: "35000", TIME_BUDGET_MS: "5000" }));
+    await comoLaApp(res);
+    const ms = Date.now() - t0;
+    assert.ok(ms >= 3300 && ms < 4600, "Gemini corta al 70 % (3.5 s) y el respaldo responde dentro de los 5 s: " + ms);
+  });
+});
+
+test("v30: JSON inválido, respuesta cortada o bloqueada → respaldo (nunca texto a medias)", async () => {
+  const casos = [
+    [gOk("Aquí está la nota: secciones…"), /JSON/],
+    [gOk("{\"secciones\": {\"s_8_1_1\": \"Dol", { candidates: [{ content: { parts: [{ text: "{\"secciones\": {\"s_8_1_1\": \"Dol" }] }, finishReason: "MAX_TOKENS" }] }), /incompleta/],
+    [{ status: 200, body: { promptFeedback: { blockReason: "SAFETY" } } }, /bloqueó/],
+    [{ status: 200, body: { candidates: [{ content: { parts: [] }, finishReason: "PROHIBITED_CONTENT" }] } }, /PROHIBITED_CONTENT/]
+  ];
+  for (const [resp, motivo] of casos) {
+    await conGemini(() => resp, async () => {
+      const res = await worker.fetch(post(solicitudNota()), envG(cfNota()));
+      const data = await res.clone().json();
+      assert.equal(JSON.parse(await comoLaApp(res)).secciones.s_8_1_1, "Respaldo CF.");
+      assert.match(data.puente.motivo, motivo);
+    });
+  }
+});
+
+test("v30: clave inválida o modelo inexistente → respaldo y pausa larga (no insiste en cada nota)", async () => {
+  for (const [resp, motivo] of [[gErr(400, "API key not valid. Please pass a valid API key.", "INVALID_ARGUMENT"), /clave de Gemini inválida/], [gErr(404, "models/gemini-9 is not found for API version v1beta", "NOT_FOUND"), /no disponible \(404\)/]]) {
+    await conGemini(() => resp, async (calls) => {
+      const e = envG(cfNota());
+      const d = await (await worker.fetch(post(solicitudNota()), e)).json();
+      assert.match(d.puente.motivo, motivo);
+      await worker.fetch(post(solicitudNota()), e);
+      assert.equal(calls.length, 1);
+    });
+  }
+});
+
+test("v30: Rx con Gemini → una lectura con razonamiento medio y el mismo candado si no ve fractura", async () => {
+  const neg = JSON.parse(lecturaRx(NEG).response);
+  await conGemini(() => gOk(JSON.stringify(neg)), async (calls) => {
+    const ai = fakeAI(() => { throw new Error("no debería usar Cloudflare"); });
+    const obj = JSON.parse(await comoLaApp(await worker.fetch(post(solicitudRx()), envG(ai))));
+    assert.match(obj.patron_y_trazo, LOCK);
+    assert.ok(obj.limitaciones_o_no_valorable.includes("La IA puede pasar por alto fracturas evidentes: un resultado negativo nunca descarta lesión."));
+    assert.deepEqual(calls[0].payload.generationConfig.thinkingConfig, { thinkingLevel: "medium" });
+    assert.equal(calls[0].payload.contents[0].parts[1].inline_data.mime_type, "image/jpeg", "la imagen va tal cual a Gemini");
+    assert.equal(ai.calls.length, 0);
+  });
+  const pos = JSON.parse(lecturaRx(POS).response);
+  await conGemini(() => gOk(JSON.stringify(pos)), async () => {
+    const obj = JSON.parse(await comoLaApp(await worker.fetch(post(solicitudRx()), envG(fakeAI(() => ({}))))));
+    assert.equal(obj.patron_y_trazo, POS);
+    assert.ok(obj.limitaciones_o_no_valorable.some((l) => /proyección indicada/.test(l)));
+  });
+});
+
+test("v30: Rx — si Gemini falla, vuelve la doble lectura gratuita con su candado", async () => {
+  await conGemini(() => gErr(429, "quota", "RESOURCE_EXHAUSTED"), async () => {
+    const ai = fakeAI((model) => (model.includes("kimi") ? lecturaRx(POS) : lecturaRx(NEG)));
+    const res = await worker.fetch(post(solicitudRx()), envG(ai));
+    const data = await res.clone().json();
+    const obj = JSON.parse(await comoLaApp(res));
+    assert.equal(obj.patron_y_trazo, POS);
+    assert.equal(data.puente.respaldo, true);
+    assert.equal(ai.calls.length, 2, "doble lectura");
+  });
+});
+
+test("v30: dictado con Gemini → el audio va a Gemini (detecta datos personales dichos en voz alta); si falla, Whisper", async () => {
+  const tr = JSON.stringify({ transcripcion: "Masculino de 45 años, plan RAFI.", segmentos_inaudibles: [], alerta_pii_en_audio: true });
+  await conGemini(() => gOk(tr), async (calls) => {
+    const ai = fakeAI(() => { throw new Error("no debería usar Whisper"); });
+    const obj = JSON.parse(await comoLaApp(await worker.fetch(post(solicitudAudio()), envG(ai))));
+    assert.equal(obj.alerta_pii_en_audio, true);
+    assert.equal(calls[0].payload.contents[0].parts[1].inline_data.mime_type, "audio/mp4");
+  });
+  await conGemini(() => gErr(500, "Internal error", "INTERNAL"), async () => {
+    const ai = fakeAI(() => ({ text: "Plan RAFI." }));
+    const obj = JSON.parse(await comoLaApp(await worker.fetch(post(solicitudAudio()), envG(ai))));
+    assert.equal(obj.transcripcion, "Plan RAFI.");
+    assert.equal(ai.calls[0].model, "@cf/openai/whisper-large-v3-turbo");
+  });
+});
+
+test("v30: Gemini en pausa y cuota de Cloudflare agotada → 429 con hora de renovación y el motivo de Gemini aparte", async () => {
+  await conGemini(() => gErr(429, "quota", "RESOURCE_EXHAUSTED"), async () => {
+    const ai = fakeAI(() => { throw new Error("4006: you have used up your daily free allocation of 10,000 neurons"); });
+    const res = await worker.fetch(post(solicitudNota()), envG(ai));
+    assert.equal(res.status, 429);
+    const d = await res.json();
+    assert.match(d.error, /18:00/);
+    assert.match(d.gemini, /429/);
+  });
+});
+
+test("v30: sin enlace AI pero con Gemini → funciona; si Gemini falla, explica que falta el respaldo", async () => {
+  await conGemini(() => gOk(NOTA_OK), async () => {
+    await comoLaApp(await worker.fetch(post(solicitudNota()), envG(undefined)));
+  });
+  await conGemini(() => gErr(503, "overloaded", "UNAVAILABLE"), async () => {
+    const res = await worker.fetch(post(solicitudNota()), envG(undefined));
+    assert.equal(res.status, 502);
+    assert.match((await res.json()).error, /enlace de Workers AI/);
+  });
+});
+
+test("v30: modelo configurable (GEMINI_MODELO, o GEMINI_MODELS del puente v3.0) y protegido contra valores raros", async () => {
+  for (const [extra, esperado] of [[{ GEMINI_MODELO: "gemini-4-neon" }, "gemini-4-neon"], [{ GEMINI_MODELS: "gemini-3.8-flash,gemini-2.5-flash" }, "gemini-3.8-flash"], [{ GEMINI_MODELO: "../../otro?x=1" }, "gemini-4-hydrogen"]]) {
+    await conGemini(() => gOk(NOTA_OK), async (calls) => {
+      await comoLaApp(await worker.fetch(post(solicitudNota()), envG(cfNota(), extra)));
+      assert.equal(calls[0].model, esperado);
+    });
+  }
+});
+
+test("v30: el token sigue siendo obligatorio con Gemini activo (sin token no se llama a Google)", async () => {
+  await conGemini(() => { throw new Error("no debería llamar a Gemini"); }, async (calls) => {
+    const res = await worker.fetch(post(solicitudNota(), { "X-TyO-Token": "otro-token-incorrecto-123" }), envG(cfNota()));
+    assert.equal(res.status, 401);
+    const res2 = await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: APP } }), envG(cfNota()));
+    assert.equal(res2.status, 401);
+    assert.equal(calls.length, 0);
+  });
+});
+
+test("v30: archivos raros se rechazan antes de llamar a Gemini (no gastan cuota)", async () => {
+  await conGemini(() => { throw new Error("no debería llamar a Gemini"); }, async (calls) => {
+    const body = { contents: [{ parts: [{ inline_data: { mime_type: "image/heic", data: PNG_1PX } }] }] };
+    const res = await worker.fetch(post(body), envG(cfNota()));
+    assert.equal(res.status, 415);
+    assert.equal(calls.length, 0);
+  });
+});
+
+const get = (e) => worker.fetch(new Request(URL_PUENTE, { headers: { Origin: APP, "X-TyO-Token": TOKEN } }), e);
+
+test("v30: «Probar conexión» con Gemini apagado lo dice y no llama a Google", async () => {
+  await conGemini(() => { throw new Error("no debería llamar a Gemini"); }, async () => {
+    const d = await (await get(env(fakeAI(() => ({})), { GEMINI_API_KEY: GKEY }))).json();
+    assert.equal(d.version, "30");
+    assert.match(d.provider, /Gemini apagado/);
+    assert.equal(d.gemini.activo, false);
+    assert.equal(d.models.texto[0], "@cf/google/gemma-4-26b-a4b-it");
+  });
+});
+
+test("v30: «Probar conexión» con Gemini activo hace una pregunta mínima y muestra si responde", async () => {
+  await conGemini(() => gOk("OK"), async (calls) => {
+    const d = await (await get(envG(fakeAI(() => ({}))))).json();
+    assert.match(d.provider, /^Gemini 4 Hydrogen ✓ con respaldo Cloudflare Workers AI$/);
+    assert.equal(d.gemini.responde, true);
+    assert.deepEqual(d.models.texto.slice(0, 2), ["gemini-4-hydrogen", "@cf/google/gemma-4-26b-a4b-it"]);
+    assert.equal(d.models.radiografia[0], "gemini-4-hydrogen");
+    assert.equal(calls.length, 1);
+    assert.match(JSON.stringify(calls[0].payload), /OK/);
+    assert.doesNotMatch(JSON.stringify(d), new RegExp(GKEY));
+  });
+  await conGemini(() => gErr(429, "Quota exceeded, limit: 0", "RESOURCE_EXHAUSTED"), async () => {
+    const d = await (await get(envG(fakeAI(() => ({}))))).json();
+    assert.equal(d.keyConfigured, true, "el respaldo sigue disponible");
+    assert.match(d.provider, /Cloudflare Workers AI \(plan gratuito; Gemini 4 Hydrogen no responde: .*plan de pago/);
+  });
+  await conGemini(() => { throw new Error("no debería llamar a Gemini"); }, async () => {
+    const d = await (await get(env(fakeAI(() => ({})), { GEMINI_ACTIVO: "si" }))).json();
+    assert.match(d.provider, /falta el secreto GEMINI_API_KEY/);
+  });
+});
+
+test("v30: si «Probar conexión» confirma que Gemini volvió, se quita la pausa", async () => {
+  let fail = true;
+  await conGemini(() => (fail ? gErr(400, "API key not valid.", "INVALID_ARGUMENT") : n2()), async (calls) => {
+    const e = envG(cfNota());
+    await worker.fetch(post(solicitudNota()), e); // falla y pausa
+    fail = false;
+    const d = await (await get(e)).json();
+    assert.equal(d.gemini.responde, true);
+    const r = await (await worker.fetch(post(solicitudNota()), e)).json();
+    assert.equal(r.puente.proveedor, "google-gemini");
+    assert.equal(calls.length, 3);
+  });
+  function n2() { return gOk(NOTA_OK); }
+});
+
+test("v30: una respuesta de Gemini con forma inesperada nunca rompe la nota: pasa al respaldo", async () => {
+  await conGemini(() => ({ status: 200, body: { candidates: "esto no es una lista" } }), async () => {
+    const res = await worker.fetch(post(solicitudNota()), envG(cfNota()));
+    const d = await res.clone().json();
+    assert.equal(JSON.parse(await comoLaApp(res)).secciones.s_8_1_1, "Respaldo CF.");
+    assert.equal(d.puente.respaldo, true);
+  });
+  await conGemini(() => ({ status: 200, body: "<html>proxy</html>" }), async () => {
+    const res = await worker.fetch(post(solicitudNota()), envG(cfNota()));
+    assert.match((await res.clone().json()).puente.motivo, /ilegible/);
+    await comoLaApp(res);
+  });
 });
