@@ -323,7 +323,7 @@ test("si ambos modelos se cuelgan → 502 antes de que la app corte, nombrando q
 test("«Probar conexión» informa también los modelos de fotos", async () => {
   const res = await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: APP, "X-TyO-Token": TOKEN } }), env(fakeAI(() => ({}))));
   const d = await res.json();
-  assert.equal(d.version, "31");
+  assert.equal(d.version, "32");
   assert.deepEqual(d.models.radiografia, ["@cf/meta/llama-4-scout-17b-16e-instruct", "@cf/moonshotai/kimi-k2.5"]);
   assert.deepEqual(d.models.imagen, ["@cf/meta/llama-4-scout-17b-16e-instruct", "@cf/google/gemma-4-26b-a4b-it"]);
 });
@@ -869,7 +869,7 @@ const get = (e) => worker.fetch(new Request(URL_PUENTE, { headers: { Origin: APP
 test("v30: «Probar conexión» con Gemini apagado lo dice y no llama a Google", async () => {
   await conGemini(() => { throw new Error("no debería llamar a Gemini"); }, async () => {
     const d = await (await get(env(fakeAI(() => ({})), { GEMINI_API_KEY: GKEY }))).json();
-    assert.equal(d.version, "31");
+    assert.equal(d.version, "32");
     assert.match(d.provider, /Gemini apagado/);
     assert.equal(d.gemini.activo, false);
     assert.equal(d.models.texto[0], "@cf/google/gemma-4-26b-a4b-it");
@@ -1106,7 +1106,7 @@ test("v31: el calendario nunca usa la IA ni llama a Google", async () => {
 test("v31: «Probar conexión» avisa que el puente ya tiene calendario", async () => {
   const d = await (await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: APP, "X-TyO-Token": TOKEN } }), env(fakeAI(() => ({}))))).json();
   assert.equal(d.calendario, true);
-  assert.equal(d.version, "31");
+  assert.equal(d.version, "32");
 });
 
 test("v31: 300 roles al azar → el calendario coincide día por día con el cálculo de la app (rolDia)", async () => {
@@ -1152,4 +1152,116 @@ test("v31: rol diario con 3 avisos se genera rápido y con tamaño razonable", a
   const ms = performance.now() - t0;
   assert.ok(ms < 400, "tardó " + ms.toFixed(0) + " ms");
   assert.ok(ics.length < 900_000, ics.length + " bytes");
+});
+
+// ---------------------------------------------------------------------------
+// v32 · Multipack Resident Assist (un solo puente para todas las apps)
+// ---------------------------------------------------------------------------
+
+const RA = "https://residentassist.app";
+const envRA = (ai, extra = {}) => env(ai, { ALLOWED_ORIGINS: APP + "," + RA, ...extra });
+const sysDe = (input) => (input.messages || []).filter((m) => m.role === "system").map((m) => (typeof m.content === "string" ? m.content : JSON.stringify(m.content))).join("\n");
+
+test("v32: TyO (sin especialidad) recibe exactamente lo mismo que en el v31", async () => {
+  const ai = fakeAI(() => ({ response: JSON.stringify({ secciones: { s_8_1_1: "Dolor", s_8_1_2: "[NO REFERIDO]" } }) }));
+  const res = await worker.fetch(post(solicitudNota()), env(ai));
+  const data = await res.clone().json();
+  assert.deepEqual(Object.keys(data).sort(), ["candidates", "modelVersion", "puente"].sort().concat(data.usageMetadata ? ["usageMetadata"] : []).sort());
+  assert.equal(data.ok, undefined);
+  assert.equal(data.text, undefined);
+  const sys = sysDe(ai.calls[0].input);
+  assert.match(sys, /Eres auditor NOM-004/);
+  assert.doesNotMatch(sys, /Especialidad:/);
+  JSON.parse(await comoLaApp(res));
+});
+
+test("v32: una especialidad desconocida tampoco agrega nada", async () => {
+  const ai = fakeAI(() => ({ response: "ok" }));
+  const res = await worker.fetch(post({ specialty: "dermatologia", contents: [{ parts: [{ text: "Hola" }] }] }), env(ai));
+  const data = await res.json();
+  assert.equal(res.status, 200);
+  assert.equal(data.ok, undefined);
+  assert.doesNotMatch(sysDe(ai.calls[0].input), /Especialidad:/);
+});
+
+test("v32: MG/Cx/GyO/MI/Pedi (prompt + systemInstruction en texto) reciben ok, text y candidates", async () => {
+  for (const [enviada, esperada, palabra] of [["mg", "medicina_general", "Medicina General"], ["cirugia", "cirugia_general", "Cirugía General"], ["gine", "ginecologia", "NOM-007"], ["mi", "medicina_interna", "Medicina Interna"], ["pediatria", "pediatria", "Pediatría"]]) {
+    const ai = fakeAI(() => ({ response: "Nota pulida." }));
+    const req = new Request(URL_PUENTE, {
+      method: "POST",
+      headers: { Origin: RA, "Content-Type": "application/json", "X-TyO-Token": TOKEN },
+      body: JSON.stringify({ specialty: enviada, task: "texto", prompt: "Px con DM2 y HAS", systemInstruction: "Mejora únicamente la redacción. PROHIBIDO inventar." })
+    });
+    const res = await worker.fetch(req, envRA(ai));
+    assert.equal(res.status, 200, enviada + ": " + (await res.clone().text()));
+    const d = await res.json();
+    assert.equal(d.ok, true, enviada);
+    assert.equal(d.text, "Nota pulida.", enviada);
+    assert.equal(d.specialty, esperada, enviada);
+    assert.equal(d.candidates[0].content.parts[0].text, "Nota pulida.", enviada);
+    const sys = sysDe(ai.calls[0].input);
+    assert.ok(sys.includes(palabra), enviada + ": falta el prompt de la especialidad");
+    assert.match(sys, /PROHIBIDO inventar/, enviada + ": se perdió la instrucción de la app");
+    const user = JSON.stringify(ai.calls[0].input.messages);
+    assert.match(user, /Px con DM2 y HAS/, enviada + ": se perdió el texto");
+    assert.equal(res.headers.get("Access-Control-Allow-Origin"), RA);
+  }
+});
+
+test("v32: Psiq usa X-RA-Token y X-RA-Specialty (sin specialty en el cuerpo)", async () => {
+  const ai = fakeAI(() => ({ response: "Examen mental estructurado." }));
+  const req = new Request(URL_PUENTE, {
+    method: "POST",
+    headers: { Origin: RA, "Content-Type": "application/json", "X-RA-Token": TOKEN, "X-RA-Specialty": "psiquiatria" },
+    body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "Paciente orientado" }] }] })
+  });
+  const res = await worker.fetch(req, envRA(ai));
+  const d = await res.json();
+  assert.equal(res.status, 200);
+  assert.equal(d.specialty, "psiquiatria");
+  assert.match(sysDe(ai.calls[0].input), /NOM-025/);
+});
+
+test("v32: token por Authorization: Bearer; token equivocado sigue rechazado", async () => {
+  const ai = fakeAI(() => ({ response: "ok" }));
+  const ok = await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: RA, Authorization: "Bearer " + TOKEN } }), envRA(ai));
+  assert.equal(ok.status, 200);
+  const malo = await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: RA, "X-RA-Token": "otro-token-de-prueba-000" } }), envRA(ai));
+  assert.equal(malo.status, 401);
+  const sin = await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: RA } }), envRA(ai));
+  assert.equal(sin.status, 401);
+});
+
+test("v32: CORS permite los encabezados de Resident Assist y salud lista especialidades", async () => {
+  const pre = await worker.fetch(new Request(URL_PUENTE, { method: "OPTIONS", headers: { Origin: RA, "Access-Control-Request-Headers": "x-ra-token, x-ra-specialty" } }), envRA(fakeAI(() => ({}))));
+  assert.equal(pre.status, 204);
+  const h = pre.headers.get("Access-Control-Allow-Headers");
+  for (const x of ["X-TyO-Token", "X-RA-Token", "X-RA-Specialty", "Authorization"]) assert.ok(h.includes(x), x);
+  const res = await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: RA, "X-TyO-Token": TOKEN } }), envRA(fakeAI(() => ({}))));
+  const d = await res.json();
+  assert.equal(d.ok, true);
+  assert.equal(d.version, "32");
+  assert.equal(d.service, "tyo-assist-proxy");
+  for (const s of ["traumatologia", "medicina_general", "cirugia_general", "ginecologia", "medicina_interna", "pediatria", "urgencias", "anestesiologia", "psiquiatria"]) assert.ok(d.specialties.includes(s), s);
+  assert.deepEqual(d.supportedSpecialties, d.specialties);
+});
+
+test("v32: residentassist.app no autorizado si no está en ALLOWED_ORIGINS", async () => {
+  const res = await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: RA, "X-TyO-Token": TOKEN } }), env(fakeAI(() => ({}))));
+  assert.equal(res.status, 403);
+});
+
+test("v32: imagen de una app multipack (inlineData) llega al modelo de visión", async () => {
+  const ai = fakeAI((model) => ({ response: JSON.stringify({ hallazgos: "sin datos" }) }));
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const req = new Request(URL_PUENTE, {
+    method: "POST",
+    headers: { Origin: RA, "Content-Type": "application/json", "X-TyO-Token": TOKEN },
+    body: JSON.stringify({ specialty: "mi", task: "imagen", contents: [{ role: "user", parts: [{ text: "Extrae labs" }, { inlineData: { mimeType: "image/png", data: png } }] }] })
+  });
+  const res = await worker.fetch(req, envRA(ai));
+  const d = await res.json();
+  assert.equal(res.status, 200, JSON.stringify(d));
+  assert.equal(d.ok, true);
+  assert.ok(JSON.stringify(ai.calls[0].input).includes("image/png"));
 });

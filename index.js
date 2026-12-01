@@ -1,5 +1,5 @@
 /**
- * TyO Assist — Puente de IA v31 (híbrido + calendario del rol)
+ * TyO Assist / Resident Assist — Puente de IA v32 (híbrido + calendario del rol + multipack por especialidad)
  *
  * - Gemini (GEMINI_ACTIVO = "si" + secreto GEMINI_API_KEY): primero Gemini 4 Hydrogen con razonamiento
  *   controlado (bajo; medio en radiografías). Si Google falla, tarda o pone límite (429), responde el
@@ -12,9 +12,12 @@
  * - Token obligatorio (secreto APP_ACCESS_TOKEN). La clave de Gemini solo como secreto GEMINI_API_KEY.
  * - v31: /rol.ics publica el rol de guardias para el Calendario del iPhone (sin token, sin IA, sin guardar
  *   nada: el rol viaja en el propio enlace que arma la app).
+ * - v32: un solo puente para todas las apps de residentassist.app. Si la app manda su especialidad
+ *   (body.specialty o X-RA-Specialty), se antepone el prompt de esa especialidad y la respuesta agrega
+ *   ok / text / specialty. Sin especialidad (TyO) todo queda exactamente como en el v31.
  */
 
-const VERSION = "31";
+const VERSION = "32";
 const SERVICE = "tyo-assist-proxy"; // nombre que espera el botón «Probar conexión» de la app
 
 const DEFAULTS = {
@@ -30,6 +33,78 @@ const DEFAULTS = {
   MODEL_AUDIO_BACKUP: "@cf/openai/whisper",
   MAX_OUTPUT_TOKENS: 4096
 };
+
+// ---------------------------------------------------------------------------
+// v32 · Multipack Resident Assist (una app por especialidad, un solo puente)
+// Sin especialidad reconocida NO se agrega nada: así TyO recibe exactamente lo mismo que en el v31.
+// ---------------------------------------------------------------------------
+const SPECIALTY_PROMPTS = {
+  traumatologia: "Especialidad: Traumatología y Ortopedia en México (NOM-004-SSA3-2012 y RIS). Respeta lateralidad anatómica, estado neurovascular distal y clasificaciones sin asumir hallazgos no referidos. Marca faltantes como [NO REFERIDO].",
+  medicina_general: "Especialidad: Medicina General y primer contacto en México (NOM-004-SSA3-2012 y RIS). Redacción clara, criterios de referencia y abreviaturas expandidas (DM2, HAS, IVU, NAC, EVC, ERC). Marca faltantes como [NO REFERIDO].",
+  cirugia_general: "Especialidad: Cirugía General en México (NOM-004-SSA3-2012: preoperatoria 8.5, postoperatoria 8.8; RIS). Nunca inventes conteo de gasas, sangrado ni hallazgos transoperatorios. Marca faltantes como [NO REFERIDO].",
+  ginecologia: "Especialidad: Ginecología y Obstetricia en México (NOM-007-SSA2-2016, NOM-004-SSA3-2012 y RIS). Incluye fórmula obstétrica; nunca inventes SDG, FCF ni Apgar. Marca faltantes como [NO REFERIDO].",
+  medicina_interna: "Especialidad: Medicina Interna en México (NOM-004-SSA3-2012 y RIS). Organiza por problemas activos, conserva cifras exactas y ajustes renal/hepático. Marca faltantes como [NO REFERIDO].",
+  pediatria: "Especialidad: Pediatría en México (NOM-004-SSA3-2012 y RIS). Verifica peso en kg y edad con su unidad; nunca alteres dosis mg/kg. Marca faltantes como [NO REFERIDO].",
+  urgencias: "Especialidad: Urgencias Médico-Quirúrgicas en México (NOM-004-SSA3-2012, NOM-027-SSA3-2013 y RIS). Prioriza ABCDE, triage y tiempos críticos. Marca faltantes como [NO REFERIDO].",
+  anestesiologia: "Especialidad: Anestesiología en México (NOM-006-SSA3-2011, NOM-004-SSA3-2012 y RIS). Prioriza ASA, vía aérea, monitoreo transanestésico y Aldrete. Marca faltantes como [NO REFERIDO].",
+  psiquiatria: "Especialidad: Psiquiatría clínica, urgencias psiquiátricas y enlace en México (NOM-004-SSA3-2012, NOM-025-SSA2-2014, LGS y RIS art. 29-30). Estructura el examen mental sin inventar hallazgos ni cambiar dosis; destaca alertas de seguridad (QTc >= 500 ms, síndrome serotoninérgico, SNM, agranulocitosis, embarazo con valproato)."
+};
+const SPECIALTY_ALIASES = {
+  tyo: "traumatologia", traumatologia: "traumatologia", ortopedia: "traumatologia",
+  mg: "medicina_general", medicina_general: "medicina_general",
+  cx: "cirugia_general", cg: "cirugia_general", cirugia: "cirugia_general", cirugia_general: "cirugia_general",
+  gyo: "ginecologia", gine: "ginecologia", ginecologia: "ginecologia", obstetricia: "ginecologia",
+  mi: "medicina_interna", medicina_interna: "medicina_interna",
+  pedi: "pediatria", ped: "pediatria", pediatria: "pediatria",
+  urg: "urgencias", urgencias: "urgencias",
+  anest: "anestesiologia", anestesia: "anestesiologia", anestesiologia: "anestesiologia",
+  psiq: "psiquiatria", psiquiatria: "psiquiatria"
+};
+
+function resolveSpecialty(raw) {
+  const k = String(raw || "").trim().toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[\s-]+/g, "_");
+  return SPECIALTY_ALIASES[k] || null;
+}
+
+// Devuelve la solicitud lista para generate() y la especialidad (o null = igual que v31).
+function normalizeMultipackBody(body, request) {
+  const raw = body && typeof body === "object" ? body : {};
+  const spec = resolveSpecialty(raw.specialty || (request && request.headers.get("X-RA-Specialty")));
+  if (!spec) return { body: raw, spec: null };
+  const b = { ...raw };
+  if (!Array.isArray(b.contents) || !b.contents.length) {
+    const parts = [];
+    const txt = [b.prompt, b.text].filter((v) => typeof v === "string" && v.trim()).join("\n\n").trim();
+    if (txt) parts.push({ text: txt });
+    if (b.imageBase64 || b.image) {
+      let data = String(b.imageBase64 || b.image).trim();
+      let mime = String(b.mimeType || "image/jpeg").trim().toLowerCase();
+      const m = data.match(/^data:([^;]+);base64,(.+)$/i);
+      if (m) { mime = m[1].toLowerCase(); data = m[2]; }
+      parts.push({ inlineData: { mimeType: mime, data: data.replace(/\s+/g, "") } });
+    }
+    if (parts.length) b.contents = [{ role: "user", parts }];
+  }
+  b.systemInstruction = { parts: [{ text: [SPECIALTY_PROMPTS[spec], systemText(b)].filter(Boolean).join("\n\n") }] };
+  delete b.system_instruction;
+  return { body: b, spec };
+}
+
+function extractRequestToken(request) {
+  const t = request.headers.get("X-TyO-Token") || request.headers.get("X-RA-Token") || "";
+  if (String(t).trim()) return String(t).trim();
+  const auth = String(request.headers.get("Authorization") || "").trim();
+  return auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : "";
+}
+
+// Solo para apps multipack: además de candidates, ok / text / specialty (lo que leen MG, Cx, GyO, MI y Pedi v1.x).
+function multipackEnvelope(out, spec) {
+  if (!spec || !out || typeof out !== "object") return out;
+  const c = Array.isArray(out.candidates) ? out.candidates[0] : null;
+  const parts = c && c.content && Array.isArray(c.content.parts) ? c.content.parts : [];
+  const text = parts.map((p) => (p && typeof p.text === "string" ? p.text : "")).join("");
+  return { ok: true, text, specialty: spec, ...out };
+}
 
 const BODY_LIMIT_BYTES = 8 * 1024 * 1024; // 8 MB (foto comprimida o audio de varios minutos)
 const DEFAULT_TIME_BUDGET_MS = 40_000;    // la app corta a los 45 s
@@ -131,7 +206,7 @@ function originCheck(request, env) {
 function corsHeaders(origin) {
   const h = {
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, X-TyO-Token",
+    "Access-Control-Allow-Headers": "Content-Type, X-TyO-Token, X-RA-Token, X-RA-Specialty, Authorization",
     "Access-Control-Max-Age": "86400",
     "Vary": "Origin"
   };
@@ -384,6 +459,7 @@ function splitParts(body) {
 
 function systemText(body) {
   const si = body && (body.systemInstruction || body.system_instruction);
+  if (typeof si === "string") return si.trim(); // v32: las apps multipack lo mandan como texto
   const parts = si && Array.isArray(si.parts) ? si.parts : [];
   return parts.map((p) => (p && typeof p.text === "string" ? p.text : "")).filter(Boolean).join("\n");
 }
@@ -1211,6 +1287,8 @@ async function health(env) {
     tokenProtected: true,
     originsRestricted: configuredOrigins(env).length > 0,
     calendario: true,
+    specialties: Object.keys(SPECIALTY_PROMPTS),
+    supportedSpecialties: Object.keys(SPECIALTY_PROMPTS),
     gemini,
     models: { texto: pre(cfg.textModels), imagen: pre(cfg.visionModels), radiografia: pre(cfg.rxModels), audio: pre(cfg.audioModels) }
   };
@@ -1237,7 +1315,7 @@ export default {
       if (expected.length < MIN_TOKEN_LENGTH) {
         throw new PuenteError(503, "Falta configurar el secreto APP_ACCESS_TOKEN en el Worker (mínimo 16 caracteres).");
       }
-      if (!safeEqual(String(request.headers.get("X-TyO-Token") || "").trim(), expected)) {
+      if (!safeEqual(extractRequestToken(request), expected)) {
         throw new PuenteError(401, "Token incorrecto o faltante. Debe ser idéntico en ⚙️ Ajustes de la app y en el secreto APP_ACCESS_TOKEN de Cloudflare.");
       }
       if (request.method === "GET") return json(await health(env), 200, cors);
@@ -1245,8 +1323,8 @@ export default {
       if (!hasAI(env) && !geminiConfig(env).usable) {
         throw new PuenteError(503, "Falta el enlace de Workers AI llamado AI en el Worker (Settings → Bindings).");
       }
-      const body = await readJsonBody(request);
-      return json(await generate(body, env, start), 200, cors);
+      const { body, spec } = normalizeMultipackBody(await readJsonBody(request), request);
+      return json(multipackEnvelope(await generate(body, env, start), spec), 200, cors);
     } catch (err) {
       const e = err instanceof PuenteError ? err : new PuenteError(500, "Error interno del puente.");
       if (!(err instanceof PuenteError)) console.log("puente: error interno: " + errorText(err).slice(0, 120));

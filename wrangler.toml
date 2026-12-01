@@ -10,7 +10,7 @@ binding = "AI"
 
 [vars]
 # Dirección de tu app, sin "/" al final (varias: separadas por coma).
-ALLOWED_ORIGINS = "https://tyoassistx.edgargm331.workers.dev"
+ALLOWED_ORIGINS = "https://tyoassistx.edgargm331.workers.dev,https://residentassist.app,https://www.residentassist.app"
 
 # ---- Gemini ----
 # "no" = solo Cloudflare (gratis).
