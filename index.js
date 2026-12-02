@@ -1,5 +1,5 @@
 /**
- * TyO Assist / Resident Assist — Puente de IA v32 (híbrido + calendario del rol + multipack por especialidad)
+ * TyO Assist / Resident Assist — Puente de IA v33 (híbrido + calendario del rol + multipack por especialidad)
  *
  * - Gemini (GEMINI_ACTIVO = "si" + secreto GEMINI_API_KEY): primero Gemini 4 Hydrogen con razonamiento
  *   controlado (bajo; medio en radiografías). Si Google falla, tarda o pone límite (429), responde el
@@ -15,9 +15,10 @@
  * - v32: un solo puente para todas las apps de residentassist.app. Si la app manda su especialidad
  *   (body.specialty o X-RA-Specialty), se antepone el prompt de esa especialidad y la respuesta agrega
  *   ok / text / specialty. Sin especialidad (TyO) todo queda exactamente como en el v31.
+ * - v33: Geriatría; texto en «note» / «context» (Urg) e «imageMimeType» (Geri); indicación corta por acción.
  */
 
-const VERSION = "32";
+const VERSION = "33";
 const SERVICE = "tyo-assist-proxy"; // nombre que espera el botón «Probar conexión» de la app
 
 const DEFAULTS = {
@@ -47,6 +48,7 @@ const SPECIALTY_PROMPTS = {
   pediatria: "Especialidad: Pediatría en México (NOM-004-SSA3-2012 y RIS). Verifica peso en kg y edad con su unidad; nunca alteres dosis mg/kg. Marca faltantes como [NO REFERIDO].",
   urgencias: "Especialidad: Urgencias Médico-Quirúrgicas en México (NOM-004-SSA3-2012, NOM-027-SSA3-2013 y RIS). Prioriza ABCDE, triage y tiempos críticos. Marca faltantes como [NO REFERIDO].",
   anestesiologia: "Especialidad: Anestesiología en México (NOM-006-SSA3-2011, NOM-004-SSA3-2012 y RIS). Prioriza ASA, vía aérea, monitoreo transanestésico y Aldrete. Marca faltantes como [NO REFERIDO].",
+  geriatria: "Especialidad: Geriatría y ortogeriatría en México (NOM-004-SSA3-2012 y RIS). Conserva escalas y cifras exactas (Barthel, Katz, Lawton, CAM, MNA, FRAIL), ajustes por TFG y criterios de Beers/STOPP; nunca inventes datos funcionales ni cognitivos. Marca faltantes como [NO REFERIDO].",
   psiquiatria: "Especialidad: Psiquiatría clínica, urgencias psiquiátricas y enlace en México (NOM-004-SSA3-2012, NOM-025-SSA2-2014, LGS y RIS art. 29-30). Estructura el examen mental sin inventar hallazgos ni cambiar dosis; destaca alertas de seguridad (QTc >= 500 ms, síndrome serotoninérgico, SNM, agranulocitosis, embarazo con valproato)."
 };
 const SPECIALTY_ALIASES = {
@@ -58,7 +60,15 @@ const SPECIALTY_ALIASES = {
   pedi: "pediatria", ped: "pediatria", pediatria: "pediatria",
   urg: "urgencias", urgencias: "urgencias",
   anest: "anestesiologia", anestesia: "anestesiologia", anestesiologia: "anestesiologia",
-  psiq: "psiquiatria", psiquiatria: "psiquiatria"
+  psiq: "psiquiatria", psiquiatria: "psiquiatria",
+  geri: "geriatria", geriatria: "geriatria"
+};
+// Indicación corta según lo que pide la app (Urg manda «action», Geri y MG mandan «task»).
+const ACTION_HINTS = {
+  polish: "Tarea: pule la redacción de esta nota clínica conforme a NOM-004 sin inventar ni cambiar cifras, dosis ni hallazgos; conserva [NO REFERIDO].",
+  polish_note: "Tarea: pule la redacción de esta nota clínica conforme a NOM-004 sin inventar ni cambiar cifras, dosis ni hallazgos; conserva [NO REFERIDO].",
+  vision: "Tarea: describe la imagen clínica sin inventar datos ilegibles y señala lo que requiere confirmación.",
+  handoff: "Tarea: resume para entrega de guardia usando solo iniciales del paciente (LFPDPPP)."
 };
 
 function resolveSpecialty(raw) {
@@ -74,18 +84,20 @@ function normalizeMultipackBody(body, request) {
   const b = { ...raw };
   if (!Array.isArray(b.contents) || !b.contents.length) {
     const parts = [];
-    const txt = [b.prompt, b.text].filter((v) => typeof v === "string" && v.trim()).join("\n\n").trim();
+    const tipo = typeof b.noteType === "string" && b.noteType.trim() ? "Tipo de nota: " + b.noteType.trim() : "";
+    const txt = [b.prompt, b.text, tipo, b.note, b.context].filter((v) => typeof v === "string" && v.trim()).join("\n\n").trim();
     if (txt) parts.push({ text: txt });
     if (b.imageBase64 || b.image) {
       let data = String(b.imageBase64 || b.image).trim();
-      let mime = String(b.mimeType || "image/jpeg").trim().toLowerCase();
+      let mime = String(b.mimeType || b.imageMimeType || "image/jpeg").trim().toLowerCase();
       const m = data.match(/^data:([^;]+);base64,(.+)$/i);
       if (m) { mime = m[1].toLowerCase(); data = m[2]; }
       parts.push({ inlineData: { mimeType: mime, data: data.replace(/\s+/g, "") } });
     }
     if (parts.length) b.contents = [{ role: "user", parts }];
   }
-  b.systemInstruction = { parts: [{ text: [SPECIALTY_PROMPTS[spec], systemText(b)].filter(Boolean).join("\n\n") }] };
+  const hint = ACTION_HINTS[String(b.action || b.task || "").trim().toLowerCase()] || "";
+  b.systemInstruction = { parts: [{ text: [SPECIALTY_PROMPTS[spec], hint, systemText(b)].filter(Boolean).join("\n\n") }] };
   delete b.system_instruction;
   return { body: b, spec };
 }

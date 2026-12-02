@@ -323,7 +323,7 @@ test("si ambos modelos se cuelgan → 502 antes de que la app corte, nombrando q
 test("«Probar conexión» informa también los modelos de fotos", async () => {
   const res = await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: APP, "X-TyO-Token": TOKEN } }), env(fakeAI(() => ({}))));
   const d = await res.json();
-  assert.equal(d.version, "32");
+  assert.equal(d.version, "33");
   assert.deepEqual(d.models.radiografia, ["@cf/meta/llama-4-scout-17b-16e-instruct", "@cf/moonshotai/kimi-k2.5"]);
   assert.deepEqual(d.models.imagen, ["@cf/meta/llama-4-scout-17b-16e-instruct", "@cf/google/gemma-4-26b-a4b-it"]);
 });
@@ -869,7 +869,7 @@ const get = (e) => worker.fetch(new Request(URL_PUENTE, { headers: { Origin: APP
 test("v30: «Probar conexión» con Gemini apagado lo dice y no llama a Google", async () => {
   await conGemini(() => { throw new Error("no debería llamar a Gemini"); }, async () => {
     const d = await (await get(env(fakeAI(() => ({})), { GEMINI_API_KEY: GKEY }))).json();
-    assert.equal(d.version, "32");
+    assert.equal(d.version, "33");
     assert.match(d.provider, /Gemini apagado/);
     assert.equal(d.gemini.activo, false);
     assert.equal(d.models.texto[0], "@cf/google/gemma-4-26b-a4b-it");
@@ -1106,7 +1106,7 @@ test("v31: el calendario nunca usa la IA ni llama a Google", async () => {
 test("v31: «Probar conexión» avisa que el puente ya tiene calendario", async () => {
   const d = await (await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: APP, "X-TyO-Token": TOKEN } }), env(fakeAI(() => ({}))))).json();
   assert.equal(d.calendario, true);
-  assert.equal(d.version, "32");
+  assert.equal(d.version, "33");
 });
 
 test("v31: 300 roles al azar → el calendario coincide día por día con el cálculo de la app (rolDia)", async () => {
@@ -1240,7 +1240,7 @@ test("v32: CORS permite los encabezados de Resident Assist y salud lista especia
   const res = await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: RA, "X-TyO-Token": TOKEN } }), envRA(fakeAI(() => ({}))));
   const d = await res.json();
   assert.equal(d.ok, true);
-  assert.equal(d.version, "32");
+  assert.equal(d.version, "33");
   assert.equal(d.service, "tyo-assist-proxy");
   for (const s of ["traumatologia", "medicina_general", "cirugia_general", "ginecologia", "medicina_interna", "pediatria", "urgencias", "anestesiologia", "psiquiatria"]) assert.ok(d.specialties.includes(s), s);
   assert.deepEqual(d.supportedSpecialties, d.specialties);
@@ -1264,4 +1264,72 @@ test("v32: imagen de una app multipack (inlineData) llega al modelo de visión",
   assert.equal(res.status, 200, JSON.stringify(d));
   assert.equal(d.ok, true);
   assert.ok(JSON.stringify(ai.calls[0].input).includes("image/png"));
+});
+
+// ---------------------------------------------------------------------------
+// v33 · Geriatría y lo que mandan Urg y Geri
+// ---------------------------------------------------------------------------
+
+test("v33: Urg (action polish + note, sin prompt) llega con su texto y su indicación", async () => {
+  const ai = fakeAI(() => ({ response: "Nota de urgencias pulida." }));
+  const req = new Request(URL_PUENTE, {
+    method: "POST",
+    headers: { Origin: RA, "Content-Type": "application/json", "X-RA-Token": TOKEN, Authorization: "Bearer " + TOKEN, "X-RA-Specialty": "urgencias" },
+    body: JSON.stringify({ specialty: "urgencias", model: "gemini-2.5-flash", action: "polish", noteType: "Nota inicial de urgencias", note: "Masculino de 45 años con dolor torácico" })
+  });
+  const res = await worker.fetch(req, envRA(ai));
+  const d = await res.json();
+  assert.equal(res.status, 200, JSON.stringify(d));
+  assert.equal(d.text, "Nota de urgencias pulida.");
+  assert.equal(d.specialty, "urgencias");
+  const user = JSON.stringify(ai.calls[0].input.messages);
+  assert.match(user, /dolor torácico/);
+  assert.match(user, /Nota inicial de urgencias/);
+  assert.match(sysDe(ai.calls[0].input), /NOM-027/);
+  assert.match(sysDe(ai.calls[0].input), /Tarea: pule la redacción/);
+});
+
+test("v33: Urg visión (context + imageBase64 + mimeType)", async () => {
+  const ai = fakeAI(() => ({ response: JSON.stringify({ hallazgos: "ritmo sinusal" }) }));
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const req = new Request(URL_PUENTE, {
+    method: "POST",
+    headers: { Origin: RA, "Content-Type": "application/json", "X-RA-Token": TOKEN },
+    body: JSON.stringify({ specialty: "urgencias", action: "vision", modality: "ecg", context: "ECG de 12 derivaciones", imageBase64: png, mimeType: "image/png" })
+  });
+  const res = await worker.fetch(req, envRA(ai));
+  assert.equal(res.status, 200, await res.clone().text());
+  const inp = JSON.stringify(ai.calls[0].input);
+  assert.ok(inp.includes("image/png"));
+  assert.ok(inp.includes("ECG de 12 derivaciones"));
+  assert.match(sysDe(ai.calls[0].input), /Tarea: describe la imagen/);
+});
+
+test("v33: Geri (geriatria, prompt, imageMimeType) recibe su prompt de especialidad", async () => {
+  const ai = fakeAI(() => ({ response: "Nota geriátrica." }));
+  const req = new Request(URL_PUENTE + "api/ai", {
+    method: "POST",
+    headers: { Origin: RA, "Content-Type": "application/json", "X-RA-Token": TOKEN, "X-TyO-Token": TOKEN, "X-RA-Specialty": "geriatria" },
+    body: JSON.stringify({ specialty: "geriatria", task: "polish_note", prompt: "Pule esta nota: Barthel 60/100" })
+  });
+  const res = await worker.fetch(req, envRA(ai));
+  const d = await res.json();
+  assert.equal(res.status, 200, JSON.stringify(d));
+  assert.equal(d.specialty, "geriatria");
+  assert.equal(d.text, "Nota geriátrica.");
+  assert.match(sysDe(ai.calls[0].input), /Geriatría/);
+  assert.match(sysDe(ai.calls[0].input), /Beers/);
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+  const ai2 = fakeAI(() => ({ response: "ok" }));
+  const r2 = await worker.fetch(new Request(URL_PUENTE, { method: "POST", headers: { Origin: RA, "Content-Type": "application/json", "X-RA-Token": TOKEN }, body: JSON.stringify({ specialty: "geri", task: "vision", prompt: "Analiza", imageBase64: png, imageMimeType: "image/png" }) }), envRA(ai2));
+  assert.equal(r2.status, 200, await r2.clone().text());
+  assert.ok(JSON.stringify(ai2.calls[0].input).includes("image/png"));
+});
+
+test("v33: salud lista 10 especialidades (incluye geriatría)", async () => {
+  const res = await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: RA, "X-TyO-Token": TOKEN } }), envRA(fakeAI(() => ({}))));
+  const d = await res.json();
+  assert.equal(d.version, "33");
+  assert.equal(d.specialties.length, 10);
+  assert.ok(d.specialties.includes("geriatria"));
 });

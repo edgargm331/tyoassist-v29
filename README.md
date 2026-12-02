@@ -1,17 +1,18 @@
-# Puente de IA de TyO Assist y Resident Assist — v32 (híbrido + calendario del rol + multipack)
+# Puente de IA de TyO Assist y Resident Assist — v33 (híbrido + calendario del rol + multipack)
 
 Este repositorio es **solo del puente** (Worker `tyoassist-v29` en Cloudflare). Nada de esto va en el repositorio de una app (`tyoassist`, `residentassist`, …).
 
-## Un solo puente para todas las apps (v32)
+## Un solo puente para todas las apps (v32–v33)
 
 - **TyO no cambia:** si la solicitud no trae especialidad, el puente hace exactamente lo mismo que el v31 (mismas instrucciones, misma respuesta).
-- **Apps de residentassist.app:** MG, Cx, GyO, MI, Pedi y Psiq mandan su especialidad (`specialty` en el cuerpo o el encabezado `X-RA-Specialty`).
+- **Apps de residentassist.app:** MG, Cx, GyO, MI, Pedi, Psiq, Urg, Anest y Geri mandan su especialidad (`specialty` en el cuerpo o el encabezado `X-RA-Specialty`).
   - El puente antepone el prompt de esa especialidad (NOM-004 y, según el caso, NOM-007, NOM-006 o NOM-025).
-  - Acepta el texto en `prompt` y las instrucciones como texto.
+  - Acepta el texto en `prompt`, `note` o `context` (Urg), las instrucciones como texto y la imagen en `imageBase64` con `mimeType` o `imageMimeType` (Geri).
+  - Si la app dice qué quiere (`action`/`task`: pulir, visión o entrega), agrega una indicación corta.
   - Responde con `candidates` y además `ok`, `text` y `specialty`.
 - **Token:** `X-TyO-Token`, `X-RA-Token` o `Authorization: Bearer`. Sigue siendo obligatorio y es el mismo secreto `APP_ACCESS_TOKEN`.
 - **Orígenes:** `wrangler.toml` ya trae `ALLOWED_ORIGINS` con TyO, `https://residentassist.app` y `https://www.residentassist.app`. Si alguna vez publicas una app en otra dirección, agrégala ahí, separada por comas.
-- **Especialidades reconocidas:** traumatología, medicina general, cirugía general, ginecología, medicina interna, pediatría, urgencias, anestesiología y psiquiatría. «Probar conexión» las lista. Una especialidad desconocida se trata como TyO: sin prompt extra.
+- **Especialidades reconocidas:** traumatología, medicina general, cirugía general, ginecología, medicina interna, pediatría, urgencias, anestesiología, psiquiatría y geriatría. «Probar conexión» las lista. Una especialidad desconocida se trata como TyO: sin prompt extra.
 
 ## Qué hace
 
@@ -36,7 +37,7 @@ Este repositorio es **solo del puente** (Worker `tyoassist-v29` en Cloudflare). 
 
 ## Archivos
 
-`index.js` (el puente) · `wrangler.toml` (configuración) · `package.json` · `puente.test.js` (89 pruebas) · `README.md`.
+`index.js` (el puente) · `wrangler.toml` (configuración) · `package.json` · `puente.test.js` (93 pruebas) · `README.md`.
 
 ## Secretos (Cloudflare → Workers → tyoassist-v29 → Settings → Variables and Secrets, tipo **Secret**)
 
@@ -70,4 +71,4 @@ Con Gemini encendido, «Probar conexión» le hace a Google una pregunta mínima
 
 ## Pruebas (opcional, en una computadora)
 
-`npm test` → 89 pruebas con IA simulada (no gastan cuota ni llaman a Google), incluidas 14 del calendario y 8 del multipack.
+`npm test` → 93 pruebas con IA simulada (no gastan cuota ni llaman a Google), incluidas 14 del calendario y 12 del multipack.
