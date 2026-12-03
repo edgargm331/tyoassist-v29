@@ -1,5 +1,5 @@
 /**
- * TyO Assist / Resident Assist — Puente de IA v33 (híbrido + calendario del rol + multipack por especialidad)
+ * TyO Assist / Resident Assist — Puente de IA v34 (híbrido + calendario del rol + multipack por especialidad)
  *
  * - Gemini (GEMINI_ACTIVO = "si" + secreto GEMINI_API_KEY): primero Gemini 4 Hydrogen con razonamiento
  *   controlado (bajo; medio en radiografías). Si Google falla, tarda o pone límite (429), responde el
@@ -16,9 +16,10 @@
  *   (body.specialty o X-RA-Specialty), se antepone el prompt de esa especialidad y la respuesta agrega
  *   ok / text / specialty. Sin especialidad (TyO) todo queda exactamente como en el v31.
  * - v33: Geriatría; texto en «note» / «context» (Urg) e «imageMimeType» (Geri); indicación corta por acción.
+ * - v34: Otorrinolaringología, Oftalmología y Radiología (prompts y alias); sin especialidad todo igual que el v31.
  */
 
-const VERSION = "33";
+const VERSION = "34";
 const SERVICE = "tyo-assist-proxy"; // nombre que espera el botón «Probar conexión» de la app
 
 const DEFAULTS = {
@@ -49,6 +50,9 @@ const SPECIALTY_PROMPTS = {
   urgencias: "Especialidad: Urgencias Médico-Quirúrgicas en México (NOM-004-SSA3-2012, NOM-027-SSA3-2013 y RIS). Prioriza ABCDE, triage y tiempos críticos. Marca faltantes como [NO REFERIDO].",
   anestesiologia: "Especialidad: Anestesiología en México (NOM-006-SSA3-2011, NOM-004-SSA3-2012 y RIS). Prioriza ASA, vía aérea, monitoreo transanestésico y Aldrete. Marca faltantes como [NO REFERIDO].",
   geriatria: "Especialidad: Geriatría y ortogeriatría en México (NOM-004-SSA3-2012 y RIS). Conserva escalas y cifras exactas (Barthel, Katz, Lawton, CAM, MNA, FRAIL), ajustes por TFG y criterios de Beers/STOPP; nunca inventes datos funcionales ni cognitivos. Marca faltantes como [NO REFERIDO].",
+  otorrinolaringologia: "Especialidad: Otorrinolaringología y Cirugía de Cabeza y Cuello en México (NOM-004-SSA3-2012 y RIS). Respeta lateralidad (oído, fosa nasal, hemicuello), conserva cifras y escalas exactas (audiometría en dB, Weber/Rinne, Epworth, SNOT-22, House-Brackmann) y no inventes hallazgos de endoscopia ni de vía aérea. No incluyas datos que identifiquen al paciente. Marca lo dudoso como POR PRECISAR y los faltantes como [NO REFERIDO].",
+  oftalmologia: "Especialidad: Oftalmología y Ciencias Visuales en México (NOM-004-SSA3-2012 y RIS). Distingue siempre ojo derecho (OD), izquierdo (OI) y ambos (AO); conserva agudeza visual (Snellen/logMAR), presión intraocular en mmHg y refracción con su signo, y no inventes hallazgos de fondo de ojo ni de segmento anterior. No incluyas datos que identifiquen al paciente. Marca lo dudoso como POR PRECISAR y los faltantes como [NO REFERIDO].",
+  radiologia: "Especialidad: Radiología e Imagen en México (NOM-004-SSA3-2012 y RIS). Describe la técnica, la región y la lateralidad, conserva medidas, unidades y escalas exactas, y no inventes hallazgos ni comparativos no referidos. La lectura es orientativa y no sustituye el informe del radiólogo. Usa categorías RADS (BI-RADS, TI-RADS, PI-RADS, LI-RADS, Lung-RADS) solo cuando la imagen lo permita. No incluyas datos que identifiquen al paciente. Marca lo dudoso como POR PRECISAR y los faltantes como [NO REFERIDO].",
   psiquiatria: "Especialidad: Psiquiatría clínica, urgencias psiquiátricas y enlace en México (NOM-004-SSA3-2012, NOM-025-SSA2-2014, LGS y RIS art. 29-30). Estructura el examen mental sin inventar hallazgos ni cambiar dosis; destaca alertas de seguridad (QTc >= 500 ms, síndrome serotoninérgico, SNM, agranulocitosis, embarazo con valproato)."
 };
 const SPECIALTY_ALIASES = {
@@ -61,7 +65,10 @@ const SPECIALTY_ALIASES = {
   urg: "urgencias", urgencias: "urgencias",
   anest: "anestesiologia", anestesia: "anestesiologia", anestesiologia: "anestesiologia",
   psiq: "psiquiatria", psiquiatria: "psiquiatria",
-  geri: "geriatria", geriatria: "geriatria"
+  geri: "geriatria", geriatria: "geriatria",
+  orl: "otorrinolaringologia", otorrino: "otorrinolaringologia", otorrinolaringologia: "otorrinolaringologia",
+  oftalmo: "oftalmologia", oftalmologia: "oftalmologia", oftalmologia_y_ciencias_visuales: "oftalmologia",
+  radio: "radiologia", radiologia: "radiologia", imagenologia: "radiologia", radiologia_e_imagen: "radiologia"
 };
 // Indicación corta según lo que pide la app (Urg manda «action», Geri y MG mandan «task»).
 const ACTION_HINTS = {
