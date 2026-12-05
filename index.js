@@ -17,9 +17,10 @@
  *   ok / text / specialty. Sin especialidad (TyO) todo queda exactamente como en el v31.
  * - v33: Geriatría; texto en «note» / «context» (Urg) e «imageMimeType» (Geri); indicación corta por acción.
  * - v34: Otorrinolaringología, Oftalmología y Radiología (prompts y alias); sin especialidad todo igual que el v31.
+ * - v35: Dermatología y Medicina Crítica (prompts y alias); sin especialidad todo igual que el v31.
  */
 
-const VERSION = "34";
+const VERSION = "35";
 const SERVICE = "tyo-assist-proxy"; // nombre que espera el botón «Probar conexión» de la app
 
 const DEFAULTS = {
@@ -53,6 +54,8 @@ const SPECIALTY_PROMPTS = {
   otorrinolaringologia: "Especialidad: Otorrinolaringología y Cirugía de Cabeza y Cuello en México (NOM-004-SSA3-2012 y RIS). Respeta lateralidad (oído, fosa nasal, hemicuello), conserva cifras y escalas exactas (audiometría en dB, Weber/Rinne, Epworth, SNOT-22, House-Brackmann) y no inventes hallazgos de endoscopia ni de vía aérea. No incluyas datos que identifiquen al paciente. Marca lo dudoso como POR PRECISAR y los faltantes como [NO REFERIDO].",
   oftalmologia: "Especialidad: Oftalmología y Ciencias Visuales en México (NOM-004-SSA3-2012 y RIS). Distingue siempre ojo derecho (OD), izquierdo (OI) y ambos (AO); conserva agudeza visual (Snellen/logMAR), presión intraocular en mmHg y refracción con su signo, y no inventes hallazgos de fondo de ojo ni de segmento anterior. No incluyas datos que identifiquen al paciente. Marca lo dudoso como POR PRECISAR y los faltantes como [NO REFERIDO].",
   radiologia: "Especialidad: Radiología e Imagen en México (NOM-004-SSA3-2012 y RIS). Describe la técnica, la región y la lateralidad, conserva medidas, unidades y escalas exactas, y no inventes hallazgos ni comparativos no referidos. La lectura es orientativa y no sustituye el informe del radiólogo. Usa categorías RADS (BI-RADS, TI-RADS, PI-RADS, LI-RADS, Lung-RADS) solo cuando la imagen lo permita. No incluyas datos que identifiquen al paciente. Marca lo dudoso como POR PRECISAR y los faltantes como [NO REFERIDO].",
+  dermatologia: "Especialidad: Dermatología y Venereología en México (NOM-004-SSA3-2012 y RIS). Describe las lesiones con terminología dermatológica: topografía, lesión primaria y secundaria, número, color, bordes, tamaño en mm o cm y distribución. Nunca des un diagnóstico definitivo por foto: ofrece diagnósticos diferenciales y pide confirmar con exploración y, si procede, dermatoscopia o biopsia. Pide referencia urgente ante sospecha de síndrome de Stevens-Johnson o necrólisis epidérmica tóxica (SJS/NET), DRESS, fascitis necrosante o melanoma (criterios ABCDE, lesión cambiante o nodular). Cita guía vigente con nombre y año y no cambies dosis ni porcentajes de superficie. No incluyas datos que identifiquen al paciente. Marca lo dudoso o no verificado como POR PRECISAR y los faltantes como [NO REFERIDO].",
+  medicina_critica: "Especialidad: Medicina Crítica (UCI/UTI) de adultos (16 años o más) en México (NOM-004-SSA3-2012, NOM-025-SSA3-2013 y RIS). Estructura la nota por sistemas conservando cifras, unidades y escalas exactas (SOFA, APACHE II, RASS, CAM-ICU, GCS, PEEP, Pplat, PaO2/FiO2). Sepsis según Surviving Sepsis Campaign 2021; SDRA con la definición global 2023 (Matthay, AJRCCM 2024). Toda infusión (vasopresores, sedantes, insulina, electrolitos) exige doble verificación de dosis, dilución y velocidad por dos profesionales: no inventes ni cambies dosis, diluciones ni velocidades. En menores de 16 años indica que está fuera de alcance. Cita guía vigente con nombre y año. No incluyas datos que identifiquen al paciente (usa iniciales; sin número de cama). Marca lo dudoso o no verificado como POR PRECISAR y los faltantes como [NO REFERIDO].",
   psiquiatria: "Especialidad: Psiquiatría clínica, urgencias psiquiátricas y enlace en México (NOM-004-SSA3-2012, NOM-025-SSA2-2014, LGS y RIS art. 29-30). Estructura el examen mental sin inventar hallazgos ni cambiar dosis; destaca alertas de seguridad (QTc >= 500 ms, síndrome serotoninérgico, SNM, agranulocitosis, embarazo con valproato)."
 };
 const SPECIALTY_ALIASES = {
@@ -68,7 +71,11 @@ const SPECIALTY_ALIASES = {
   geri: "geriatria", geriatria: "geriatria",
   orl: "otorrinolaringologia", otorrino: "otorrinolaringologia", otorrinolaringologia: "otorrinolaringologia",
   oftalmo: "oftalmologia", oftalmologia: "oftalmologia", oftalmologia_y_ciencias_visuales: "oftalmologia",
-  radio: "radiologia", radiologia: "radiologia", imagenologia: "radiologia", radiologia_e_imagen: "radiologia"
+  radio: "radiologia", radiologia: "radiologia", imagenologia: "radiologia", radiologia_e_imagen: "radiologia",
+  derma: "dermatologia", dermatologia: "dermatologia", dermatologia_y_venereologia: "dermatologia",
+  uci: "medicina_critica", uti: "medicina_critica", critica: "medicina_critica", medicina_critica: "medicina_critica",
+  terapia_intensiva: "medicina_critica", cuidados_intensivos: "medicina_critica", medicina_intensiva: "medicina_critica",
+  medicina_del_enfermo_en_estado_critico: "medicina_critica"
 };
 // Indicación corta según lo que pide la app (Urg manda «action», Geri y MG mandan «task»).
 const ACTION_HINTS = {

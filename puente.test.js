@@ -323,7 +323,7 @@ test("si ambos modelos se cuelgan → 502 antes de que la app corte, nombrando q
 test("«Probar conexión» informa también los modelos de fotos", async () => {
   const res = await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: APP, "X-TyO-Token": TOKEN } }), env(fakeAI(() => ({}))));
   const d = await res.json();
-  assert.equal(d.version, "34");
+  assert.equal(d.version, "35");
   assert.deepEqual(d.models.radiografia, ["@cf/meta/llama-4-scout-17b-16e-instruct", "@cf/moonshotai/kimi-k2.5"]);
   assert.deepEqual(d.models.imagen, ["@cf/meta/llama-4-scout-17b-16e-instruct", "@cf/google/gemma-4-26b-a4b-it"]);
 });
@@ -869,7 +869,7 @@ const get = (e) => worker.fetch(new Request(URL_PUENTE, { headers: { Origin: APP
 test("v30: «Probar conexión» con Gemini apagado lo dice y no llama a Google", async () => {
   await conGemini(() => { throw new Error("no debería llamar a Gemini"); }, async () => {
     const d = await (await get(env(fakeAI(() => ({})), { GEMINI_API_KEY: GKEY }))).json();
-    assert.equal(d.version, "34");
+    assert.equal(d.version, "35");
     assert.match(d.provider, /Gemini apagado/);
     assert.equal(d.gemini.activo, false);
     assert.equal(d.models.texto[0], "@cf/google/gemma-4-26b-a4b-it");
@@ -1106,7 +1106,7 @@ test("v31: el calendario nunca usa la IA ni llama a Google", async () => {
 test("v31: «Probar conexión» avisa que el puente ya tiene calendario", async () => {
   const d = await (await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: APP, "X-TyO-Token": TOKEN } }), env(fakeAI(() => ({}))))).json();
   assert.equal(d.calendario, true);
-  assert.equal(d.version, "34");
+  assert.equal(d.version, "35");
 });
 
 test("v31: 300 roles al azar → el calendario coincide día por día con el cálculo de la app (rolDia)", async () => {
@@ -1177,7 +1177,7 @@ test("v32: TyO (sin especialidad) recibe exactamente lo mismo que en el v31", as
 
 test("v32: una especialidad desconocida tampoco agrega nada", async () => {
   const ai = fakeAI(() => ({ response: "ok" }));
-  const res = await worker.fetch(post({ specialty: "dermatologia", contents: [{ parts: [{ text: "Hola" }] }] }), env(ai));
+  const res = await worker.fetch(post({ specialty: "nefrologia", contents: [{ parts: [{ text: "Hola" }] }] }), env(ai));
   const data = await res.json();
   assert.equal(res.status, 200);
   assert.equal(data.ok, undefined);
@@ -1240,7 +1240,7 @@ test("v32: CORS permite los encabezados de Resident Assist y salud lista especia
   const res = await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: RA, "X-TyO-Token": TOKEN } }), envRA(fakeAI(() => ({}))));
   const d = await res.json();
   assert.equal(d.ok, true);
-  assert.equal(d.version, "34");
+  assert.equal(d.version, "35");
   assert.equal(d.service, "tyo-assist-proxy");
   for (const s of ["traumatologia", "medicina_general", "cirugia_general", "ginecologia", "medicina_interna", "pediatria", "urgencias", "anestesiologia", "psiquiatria"]) assert.ok(d.specialties.includes(s), s);
   assert.deepEqual(d.supportedSpecialties, d.specialties);
@@ -1329,9 +1329,59 @@ test("v33: Geri (geriatria, prompt, imageMimeType) recibe su prompt de especiali
 test("v33: salud lista 13 especialidades (incluye geriatría)", async () => {
   const res = await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: RA, "X-TyO-Token": TOKEN } }), envRA(fakeAI(() => ({}))));
   const d = await res.json();
-  assert.equal(d.version, "34");
-  assert.equal(d.specialties.length, 13);
+  assert.equal(d.version, "35");
+  assert.equal(d.specialties.length, 15);
   assert.ok(d.specialties.includes("geriatria"));
+});
+
+// v35 · Dermatología y Medicina Crítica
+const NUEVAS_V35 = {
+  dermatologia: ["derma", "dermatologia", "dermatología", "dermatologia_y_venereologia"],
+  medicina_critica: ["uci", "uti", "critica", "terapia_intensiva", "terapia intensiva", "medicina_critica", "cuidados_intensivos", "medicina_intensiva", "medicina_del_enfermo_en_estado_critico"]
+};
+for (const [spec, alias] of Object.entries(NUEVAS_V35)) {
+  for (const a of alias) {
+    test("v35: alias «" + a + "» resuelve a " + spec + " (ok/text/specialty)", async () => {
+      const ai = fakeAI(() => ({ response: "Nota " + spec }));
+      const res = await worker.fetch(new Request(URL_PUENTE + "api/ai", {
+        method: "POST",
+        headers: { Origin: RA, "Content-Type": "application/json", "X-RA-Token": TOKEN },
+        body: JSON.stringify({ specialty: a, prompt: "Pule esta nota" })
+      }), envRA(ai));
+      const d = await res.json();
+      assert.equal(res.status, 200, JSON.stringify(d));
+      assert.equal(d.ok, true);
+      assert.equal(d.text, "Nota " + spec);
+      assert.equal(d.specialty, spec);
+      assert.match(sysDe(ai.calls[0].input), /POR PRECISAR/);
+    });
+  }
+}
+
+test("v35: derma pide referencia urgente y no da diagnóstico definitivo por foto", async () => {
+  const ai = fakeAI(() => ({ response: "ok" }));
+  await worker.fetch(new Request(URL_PUENTE + "api/ai", {
+    method: "POST",
+    headers: { Origin: RA, "Content-Type": "application/json", "X-RA-Token": TOKEN },
+    body: JSON.stringify({ specialty: "derma", prompt: "Describe" })
+  }), envRA(ai));
+  const sys = sysDe(ai.calls[0].input);
+  assert.match(sys, /Nunca des un diagnóstico definitivo por foto/);
+  assert.match(sys, /referencia urgente/);
+  assert.match(sys, /fascitis necrosante/);
+});
+
+test("v35: medicina crítica exige doble verificación, SSC 2021 y SDRA 2023", async () => {
+  const ai = fakeAI(() => ({ response: "ok" }));
+  await worker.fetch(new Request(URL_PUENTE + "api/ai", {
+    method: "POST",
+    headers: { Origin: RA, "Content-Type": "application/json", "X-RA-Token": TOKEN },
+    body: JSON.stringify({ specialty: "uci", prompt: "Describe" })
+  }), envRA(ai));
+  const sys = sysDe(ai.calls[0].input);
+  assert.match(sys, /doble verificación/);
+  assert.match(sys, /Surviving Sepsis Campaign 2021/);
+  assert.match(sys, /definición global 2023/);
 });
 
 // v34 · Otorrinolaringología, Oftalmología y Radiología
@@ -1381,6 +1431,6 @@ test("v34: sin especialidad el puente no agrega prompt de especialidad (igual qu
   const d = await res.json();
   assert.equal(res.status, 200, JSON.stringify(d));
   assert.equal(d.specialty, undefined);
-  assert.doesNotMatch(sysDe(ai.calls[0].input), /Especialidad: (Otorrino|Oftalmo|Radiolog)/);
+  assert.doesNotMatch(sysDe(ai.calls[0].input), /Especialidad: (Otorrino|Oftalmo|Radiolog|Dermatolog|Medicina Cr)/);
   assert.ok(d.candidates);
 });
