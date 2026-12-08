@@ -1332,7 +1332,9 @@ test("v33: salud lista 15 especialidades (incluye geriatría) y v36 transcribirW
   assert.equal(d.version, "36");
   assert.equal(d.transcribirWhisper, true);
   assert.equal(d.specialties.length, 15);
-  assert.ok(d.specialties.includes("geriatria"));
+  for (const esp of ["geriatria", "otorrinolaringologia", "oftalmologia", "radiologia", "dermatologia", "medicina_critica"]) {
+    assert.ok(d.specialties.includes(esp), "Falta especialidad en salud: " + esp);
+  }
 });
 
 // v35 · Dermatología y Medicina Crítica
