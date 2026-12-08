@@ -323,7 +323,7 @@ test("si ambos modelos se cuelgan → 502 antes de que la app corte, nombrando q
 test("«Probar conexión» informa también los modelos de fotos", async () => {
   const res = await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: APP, "X-TyO-Token": TOKEN } }), env(fakeAI(() => ({}))));
   const d = await res.json();
-  assert.equal(d.version, "35");
+  assert.equal(d.version, "36");
   assert.deepEqual(d.models.radiografia, ["@cf/meta/llama-4-scout-17b-16e-instruct", "@cf/moonshotai/kimi-k2.5"]);
   assert.deepEqual(d.models.imagen, ["@cf/meta/llama-4-scout-17b-16e-instruct", "@cf/google/gemma-4-26b-a4b-it"]);
 });
@@ -869,7 +869,7 @@ const get = (e) => worker.fetch(new Request(URL_PUENTE, { headers: { Origin: APP
 test("v30: «Probar conexión» con Gemini apagado lo dice y no llama a Google", async () => {
   await conGemini(() => { throw new Error("no debería llamar a Gemini"); }, async () => {
     const d = await (await get(env(fakeAI(() => ({})), { GEMINI_API_KEY: GKEY }))).json();
-    assert.equal(d.version, "35");
+    assert.equal(d.version, "36");
     assert.match(d.provider, /Gemini apagado/);
     assert.equal(d.gemini.activo, false);
     assert.equal(d.models.texto[0], "@cf/google/gemma-4-26b-a4b-it");
@@ -1106,7 +1106,7 @@ test("v31: el calendario nunca usa la IA ni llama a Google", async () => {
 test("v31: «Probar conexión» avisa que el puente ya tiene calendario", async () => {
   const d = await (await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: APP, "X-TyO-Token": TOKEN } }), env(fakeAI(() => ({}))))).json();
   assert.equal(d.calendario, true);
-  assert.equal(d.version, "35");
+  assert.equal(d.version, "36");
 });
 
 test("v31: 300 roles al azar → el calendario coincide día por día con el cálculo de la app (rolDia)", async () => {
@@ -1240,7 +1240,7 @@ test("v32: CORS permite los encabezados de Resident Assist y salud lista especia
   const res = await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: RA, "X-TyO-Token": TOKEN } }), envRA(fakeAI(() => ({}))));
   const d = await res.json();
   assert.equal(d.ok, true);
-  assert.equal(d.version, "35");
+  assert.equal(d.version, "36");
   assert.equal(d.service, "tyo-assist-proxy");
   for (const s of ["traumatologia", "medicina_general", "cirugia_general", "ginecologia", "medicina_interna", "pediatria", "urgencias", "anestesiologia", "psiquiatria"]) assert.ok(d.specialties.includes(s), s);
   assert.deepEqual(d.supportedSpecialties, d.specialties);
@@ -1326,10 +1326,11 @@ test("v33: Geri (geriatria, prompt, imageMimeType) recibe su prompt de especiali
   assert.ok(JSON.stringify(ai2.calls[0].input).includes("image/png"));
 });
 
-test("v33: salud lista 13 especialidades (incluye geriatría)", async () => {
+test("v33: salud lista 15 especialidades (incluye geriatría) y v36 transcribirWhisper", async () => {
   const res = await worker.fetch(new Request(URL_PUENTE, { headers: { Origin: RA, "X-TyO-Token": TOKEN } }), envRA(fakeAI(() => ({}))));
   const d = await res.json();
-  assert.equal(d.version, "35");
+  assert.equal(d.version, "36");
+  assert.equal(d.transcribirWhisper, true);
   assert.equal(d.specialties.length, 15);
   assert.ok(d.specialties.includes("geriatria"));
 });
@@ -1433,4 +1434,140 @@ test("v34: sin especialidad el puente no agrega prompt de especialidad (igual qu
   assert.equal(d.specialty, undefined);
   assert.doesNotMatch(sysDe(ai.calls[0].input), /Especialidad: (Otorrino|Oftalmo|Radiolog|Dermatolog|Medicina Cr)/);
   assert.ok(d.candidates);
+});
+
+// v36 · task:"transcribir" solo Whisper (Escriba 1.1)
+const AUDIO_B64_V36 = "QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=";
+
+test("v36: task:\"transcribir\" usa solo Whisper aunque GEMINI_ACTIVO=\"si\" y exista GEMINI_API_KEY (0 llamadas a Google)", async () => {
+  const realFetch = globalThis.fetch;
+  let googleCalls = 0;
+  globalThis.fetch = async () => { googleCalls++; throw new Error("No debe llamar a Google Gemini"); };
+  try {
+    const ai = fakeAI((model) => ({ text: "Masculino con FC 82 y TA 120/80.", model }));
+    const res = await worker.fetch(new Request(URL_PUENTE, {
+      method: "POST",
+      headers: { Origin: RA, "Content-Type": "application/json", "X-RA-Token": TOKEN },
+      body: JSON.stringify({ specialty: "mg", task: "transcribir", audioBase64: AUDIO_B64_V36, mimeType: "audio/webm;codecs=opus", chunkIndex: 0, chunkTotal: 1 })
+    }), envRA(ai, { GEMINI_ACTIVO: "si", GEMINI_API_KEY: "AIzaSyPruebaFalsaNoUsar12345" }));
+    const d = await res.json();
+    assert.equal(res.status, 200, JSON.stringify(d));
+    assert.equal(googleCalls, 0);
+    assert.equal(ai.calls.length, 1);
+    assert.equal(ai.calls[0].model, "@cf/openai/whisper-large-v3-turbo");
+    assert.equal(d.ok, true);
+    assert.equal(d.task, "transcribir");
+    assert.equal(d.specialty, "medicina_general");
+    assert.equal(d.model, "@cf/openai/whisper-large-v3-turbo");
+    assert.equal(d.provider, "cloudflare-workers-ai");
+    assert.equal(d.text, "Masculino con FC 82 y TA 120/80.");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("v36: task:\"transcribir\" usa Whisper de respaldo si whisper-large-v3-turbo falla", async () => {
+  const ai = fakeAI((model) => {
+    if (model.includes("whisper-large-v3-turbo")) throw new Error("5006: invalid audio");
+    return { text: "Audio transcrito en respaldo." };
+  });
+  const res = await worker.fetch(new Request(URL_PUENTE, {
+    method: "POST",
+    headers: { Origin: RA, "Content-Type": "application/json", "X-RA-Token": TOKEN },
+    body: JSON.stringify({ specialty: "mg", task: "transcribir", audioBase64: AUDIO_B64_V36, mimeType: "audio/mp4" })
+  }), envRA(ai));
+  const d = await res.json();
+  assert.equal(res.status, 200, JSON.stringify(d));
+  assert.equal(d.model, "@cf/openai/whisper");
+  assert.equal(d.text, "Audio transcrito en respaldo.");
+});
+
+test("v36: task:\"transcribir\" falla cerrado (503) sin enlace AI aunque Gemini esté activo", async () => {
+  const realFetch = globalThis.fetch;
+  let googleCalls = 0;
+  globalThis.fetch = async () => { googleCalls++; return new Response("{}"); };
+  try {
+    const res = await worker.fetch(new Request(URL_PUENTE, {
+      method: "POST",
+      headers: { Origin: RA, "Content-Type": "application/json", "X-RA-Token": TOKEN },
+      body: JSON.stringify({ specialty: "mg", task: "transcribir", audioBase64: AUDIO_B64_V36, mimeType: "audio/webm" })
+    }), { APP_ACCESS_TOKEN: TOKEN, ALLOWED_ORIGINS: RA, GEMINI_ACTIVO: "si", GEMINI_API_KEY: "AIzaSyPruebaFalsaNoUsar12345" });
+    const d = await res.json();
+    assert.equal(res.status, 503);
+    assert.equal(googleCalls, 0);
+    assert.match(d.error, /Whisper|Workers AI/);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("v36: task:\"transcribir\" rechaza MODEL_AUDIO no-Whisper (p. ej. gemini) con 503", async () => {
+  const ai = fakeAI(() => ({ text: "nunca" }));
+  const res = await worker.fetch(new Request(URL_PUENTE, {
+    method: "POST",
+    headers: { Origin: RA, "Content-Type": "application/json", "X-RA-Token": TOKEN },
+    body: JSON.stringify({ specialty: "mg", task: "transcribir", audioBase64: AUDIO_B64_V36, mimeType: "audio/webm" })
+  }), envRA(ai, { MODEL_AUDIO: "gemini-2.5-flash", MODEL_AUDIO_BACKUP: "gemini-4-hydrogen" }));
+  assert.equal(res.status, 503);
+  assert.equal(ai.calls.length, 0);
+});
+
+test("v36: task:\"transcribir\" rechaza audioBase64 vacío/dañado (400) y mimeType no audio (415)", async () => {
+  const ai = fakeAI(() => ({ text: "nunca" }));
+  const rEmpty = await worker.fetch(new Request(URL_PUENTE, {
+    method: "POST",
+    headers: { Origin: RA, "Content-Type": "application/json", "X-RA-Token": TOKEN },
+    body: JSON.stringify({ specialty: "mg", task: "transcribir", audioBase64: "   ", mimeType: "audio/webm" })
+  }), envRA(ai));
+  assert.equal(rEmpty.status, 400);
+
+  const rBadB64 = await worker.fetch(new Request(URL_PUENTE, {
+    method: "POST",
+    headers: { Origin: RA, "Content-Type": "application/json", "X-RA-Token": TOKEN },
+    body: JSON.stringify({ specialty: "mg", task: "transcribir", audioBase64: "@@@no_es_base64@@@", mimeType: "audio/webm" })
+  }), envRA(ai));
+  assert.equal(rBadB64.status, 400);
+
+  const rMime = await worker.fetch(new Request(URL_PUENTE, {
+    method: "POST",
+    headers: { Origin: RA, "Content-Type": "application/json", "X-RA-Token": TOKEN },
+    body: JSON.stringify({ specialty: "mg", task: "transcribir", audioBase64: AUDIO_B64_V36, mimeType: "application/pdf" })
+  }), envRA(ai));
+  assert.equal(rMime.status, 415);
+  assert.equal(ai.calls.length, 0);
+});
+
+test("v36: task:\"transcribir\" no registra audioBase64 ni texto transcrito en console.log", async () => {
+  const origLog = console.log;
+  const logs = [];
+  console.log = (...args) => logs.push(args.map(String).join(" "));
+  try {
+    const ai = fakeAI(() => ({ text: "TRANSCRIPCION_SECRETA_PACIENTE" }));
+    const res = await worker.fetch(new Request(URL_PUENTE, {
+      method: "POST",
+      headers: { Origin: RA, "Content-Type": "application/json", "X-RA-Token": TOKEN },
+      body: JSON.stringify({ specialty: "mg", task: "transcribir", audioBase64: AUDIO_B64_V36, mimeType: "audio/webm" })
+    }), envRA(ai));
+    assert.equal(res.status, 200);
+    const joined = logs.join("\n");
+    assert.equal(joined.includes(AUDIO_B64_V36), false);
+    assert.equal(joined.includes("TRANSCRIPCION_SECRETA_PACIENTE"), false);
+  } finally {
+    console.log = origLog;
+  }
+});
+
+test("v36: task:\"transcribir\" acepta data URI y preserva chunkIndex/chunkTotal con specialty resuelta", async () => {
+  const ai = fakeAI(() => ({ text: "Segmento 2 listo." }));
+  const res = await worker.fetch(new Request(URL_PUENTE, {
+    method: "POST",
+    headers: { Origin: RA, "Content-Type": "application/json", "X-RA-Token": TOKEN },
+    body: JSON.stringify({ specialty: "mg", task: "transcribir", audioBase64: "data:audio/mp4;base64," + AUDIO_B64_V36, mimeType: "audio/webm", chunkIndex: 1, chunkTotal: 3 })
+  }), envRA(ai));
+  const d = await res.json();
+  assert.equal(res.status, 200, JSON.stringify(d));
+  assert.equal(d.chunkIndex, 1);
+  assert.equal(d.chunkTotal, 3);
+  assert.equal(d.specialty, "medicina_general");
+  assert.equal(ai.calls[0].input.audio, AUDIO_B64_V36);
 });

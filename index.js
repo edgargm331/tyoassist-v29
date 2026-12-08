@@ -1,5 +1,5 @@
 /**
- * TyO Assist / Resident Assist — Puente de IA v34 (híbrido + calendario del rol + multipack por especialidad)
+ * TyO Assist / Resident Assist — Puente de IA v36 (híbrido + calendario del rol + multipack + transcribir Whisper)
  *
  * - Gemini (GEMINI_ACTIVO = "si" + secreto GEMINI_API_KEY): primero Gemini 4 Hydrogen con razonamiento
  *   controlado (bajo; medio en radiografías). Si Google falla, tarda o pone límite (429), responde el
@@ -18,9 +18,10 @@
  * - v33: Geriatría; texto en «note» / «context» (Urg) e «imageMimeType» (Geri); indicación corta por acción.
  * - v34: Otorrinolaringología, Oftalmología y Radiología (prompts y alias); sin especialidad todo igual que el v31.
  * - v35: Dermatología y Medicina Crítica (prompts y alias); sin especialidad todo igual que el v31.
+ * - v36: task:"transcribir" usa únicamente Whisper de Cloudflare Workers AI (nunca Gemini directo ni logs de audio/texto) para Escriba 1.1.
  */
 
-const VERSION = "35";
+const VERSION = "36";
 const SERVICE = "tyo-assist-proxy"; // nombre que espera el botón «Probar conexión» de la app
 
 const DEFAULTS = {
@@ -542,6 +543,54 @@ async function transcribe(env, audios, sys, cfg, start) {
     }
   }
   return { text: texts.filter(Boolean).join("\n").trim(), model: usedModel };
+}
+
+// v36: tarea explícita "transcribir" solo en Cloudflare Workers AI (Whisper). Nunca toca Gemini ni guarda/loguea audio o texto.
+async function handleTranscribe(raw, request, env, start) {
+  if (!hasAI(env)) {
+    throw new PuenteError(503, "Falta el enlace de Workers AI llamado AI en el Worker (requerido para transcribir solo con Whisper).");
+  }
+  const cfg = config(env);
+  const whisperModels = cfg.audioModels.filter((m) => /whisper/i.test(m) && !/gemini/i.test(m));
+  if (!whisperModels.length) {
+    throw new PuenteError(503, "MODEL_AUDIO debe ser un modelo Whisper de Cloudflare (sin Gemini).");
+  }
+  let audios = [];
+  if (raw && (raw.audioBase64 || raw.audio)) {
+    let data = String(raw.audioBase64 || raw.audio).trim();
+    let mime = String(raw.mimeType || raw.imageMimeType || "audio/webm").toLowerCase().split(";")[0].trim();
+    const m = data.match(/^data:([^;]+);base64,(.+)$/i);
+    if (m) { mime = m[1].toLowerCase().split(";")[0].trim(); data = m[2]; }
+    data = data.replace(/\s+/g, "");
+    if (!mime.startsWith("audio/") && mime !== "video/mp4" && mime !== "video/webm") {
+      throw new PuenteError(415, "Formato de audio no compatible (" + (mime || "desconocido") + ").");
+    }
+    if (!data || !/^[A-Za-z0-9+/]+=*$/.test(data.slice(0, 256))) {
+      throw new PuenteError(400, "El audio está vacío o dañado.");
+    }
+    audios = [{ mime, data }];
+  } else {
+    audios = splitParts(raw).audios;
+  }
+  if (!audios.length) {
+    throw new PuenteError(400, "Falta audio válido para transcribir.");
+  }
+  const spec = resolveSpecialty((raw && raw.specialty) || (request && request.headers.get("X-RA-Specialty")));
+  const sys = spec ? SPECIALTY_PROMPTS[spec] : "";
+  const t = await transcribe(env, audios, sys, { ...cfg, audioModels: whisperModels }, start);
+  return {
+    ok: true,
+    text: t.text,
+    model: t.model,
+    provider: "cloudflare-workers-ai",
+    specialty: spec || null,
+    task: "transcribir",
+    chunkIndex: Number.isInteger(raw && raw.chunkIndex) ? raw.chunkIndex : 0,
+    chunkTotal: Number.isInteger(raw && raw.chunkTotal) ? raw.chunkTotal : 1,
+    puente: { version: VERSION, proveedor: "cloudflare-workers-ai", respaldo: false },
+    candidates: [{ content: { role: "model", parts: [{ text: t.text }] }, finishReason: "STOP", index: 0 }],
+    modelVersion: t.model
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1313,6 +1362,7 @@ async function health(env) {
     tokenProtected: true,
     originsRestricted: configuredOrigins(env).length > 0,
     calendario: true,
+    transcribirWhisper: true,
     specialties: Object.keys(SPECIALTY_PROMPTS),
     supportedSpecialties: Object.keys(SPECIALTY_PROMPTS),
     gemini,
@@ -1346,10 +1396,14 @@ export default {
       }
       if (request.method === "GET") return json(await health(env), 200, cors);
       if (request.method !== "POST") throw new PuenteError(405, "Método no permitido.");
+      const rawBody = await readJsonBody(request);
+      if (String((rawBody && rawBody.task) || "").trim().toLowerCase() === "transcribir") {
+        return json(await handleTranscribe(rawBody, request, env, start), 200, cors);
+      }
       if (!hasAI(env) && !geminiConfig(env).usable) {
         throw new PuenteError(503, "Falta el enlace de Workers AI llamado AI en el Worker (Settings → Bindings).");
       }
-      const { body, spec } = normalizeMultipackBody(await readJsonBody(request), request);
+      const { body, spec } = normalizeMultipackBody(rawBody, request);
       return json(multipackEnvelope(await generate(body, env, start), spec), 200, cors);
     } catch (err) {
       const e = err instanceof PuenteError ? err : new PuenteError(500, "Error interno del puente.");
