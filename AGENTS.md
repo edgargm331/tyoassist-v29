@@ -10,8 +10,8 @@ Este repositorio corresponde **únicamente al Worker de Cloudflare `tyoassist-v2
   - `docs/GOBERNANZA-RELEASE.md` (reglas de liberación y puertas humanas)
   - `docs/DECISIONES-MEDICO.md` (aprobaciones clínicas y técnicas del médico)
 - **Estado actual (v36):**
-  - En `main` de este repo está hasta **v36** (`task: "transcribir"` solo Whisper para Escriba 1.1; 130/130 pruebas).
-  - En Cloudflare está confirmado el despliegue **v33**; **v34** (ORL, Oftalmo, Radio), **v35** (Derma, Medicina Crítica) y **v36** (`transcribir` Whisper) están listos en código y pendientes de despliegue manual por el Dr. Garduño.
+  - En `main` de este repo está **v36** (`task: "transcribir"` solo Whisper para Escriba 1.1; 130/130 pruebas).
+  - **v34–v36 desplegados en Cloudflare el 9 dic 2026.** Versión activa confirmada: `808f48f3-314f-4262-a989-30da0f0a3367` (100 %). El *dry-run* empaqueta 63.44 KiB (20.34 KiB gzip); bindings AI y Whisper confirmados. `APP_ACCESS_TOKEN` y `GEMINI_API_KEY` constan como Secrets sin leer sus valores. `GEMINI_ACTIVO` permanece en `no`.
 
 ## Contratos inquebrantables del puente
 1. **Compatibilidad TyO (v31):** cualquier solicitud sin `specialty` ni encabezado `X-RA-Specialty` (o con especialidad no reconocida) debe comportarse exactamente igual que el v31, conservando doble lectura de Rx y candado «no descarta fractura».
